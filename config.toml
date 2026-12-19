@@ -1,11 +1,17 @@
 # victus-ctl configuration for HP Victus 16-r1049nt (BaseBoard 8C99, BIOS F.15)
-# Phase 3: Headless daemon (`victus-ctl run`), smooth curve, keep-alive, watchdog, sleep/wake, AC/DC & BIOS guard.
+# v1.1.0: Hardened headless daemon with independent supervised watchdog, typed sensors,
+# hardcoded 8C99 HW fan limits (18..=58 / Fan2<=61), and configurable BIOS compatibility policy.
 
 [system]
 expected_board_id = "8C99"
+# "warn_and_verify": warns on unverified BIOS versions, checks 0x28 policy=V1 + strict rwReturnCode.
+# "strict": blocks all WMI writes unless current BIOS is listed in `verified_bios_versions`.
+bios_policy = "warn_and_verify"
+verified_bios_versions = ["F.15"]
 poll_interval_ms = 1000
 keepalive_interval_s = 25
 watchdog_interval_s = 5
+no_sensor_startup_grace_s = 20 # Trigger emergency Max Fan if zero valid die temps appear after boot
 critical_temp_c = 95
 max_consecutive_wmi_errors = 3
 
@@ -17,7 +23,12 @@ max_battery_drain_pct = 40     # Software threshold: 100 - 40 = 60% battery floo
 
 [sensors]
 primary_cpu = "pawnio"         # Microsoft-signed PawnIO v2.1.0+ (read-only IntelMSR package temp)
-fallback_on_error = true       # Auto-fallback to WMI 0x23 + NVML without crashing
+fallback_on_error = true       # Enter explicit CPU Degraded Mode without crashing if PawnIO is unavailable
+# When PawnIO CPU package die temp is unavailable (PCH/IR/GPU are NEVER disguised as CPU temp):
+# "safe_floor" -> holds at least `degraded_cpu_floor_level` while still following GPU & IR curves
+# "bios_auto"  -> hands fan curve control back to BIOS Auto while preserving power profile
+degraded_cpu_behavior = "safe_floor"
+degraded_cpu_floor_level = 28  # 2800 RPM (coupled -> 2800/3100 RPM) safety floor in CPU Degraded Mode
 
 [fan]
 mode = "curve"                 # "auto" | "manual" | "curve" | "max"

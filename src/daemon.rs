@@ -1,15 +1,19 @@
 use crate::bios_guard::{
-    self, current_utc_rfc3339_approx, log_windows_event, EventLevel, StateFile,
+    self, current_utc_rfc3339_approx, evaluate_bios_compatibility, log_windows_event,
+    CompatibilityIdentity, EventLevel, StateFile, WritePermission,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DegradedCpuBehavior};
 use crate::fan_curve::{apply_coupled_offset, FanControllerState};
 use crate::sensors::SensorHub;
+use crate::watchdog::{
+    spawn_watchdog_with_transport, WatchdogConfig, WatchdogShared, WatchdogSnapshot,
+};
 use crate::wmi_bios::{
     decode_voltage_offset, hex_bytes, is_process_elevated, ThermalModeV1, WmiClient,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,14 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const EVENT_ID_STARTED_OR_RESUMED: u32 = 1001;
 const EVENT_ID_BIOS_CHANGED: u32 = 2001;
 const EVENT_ID_WMI_SAFE_FALLBACK: u32 = 2002;
-const EVENT_ID_WATCHDOG_EMERGENCY: u32 = 3001;
+const EVENT_ID_CPU_DEGRADED: u32 = 2004;
 
 const BATTERY_RELEASE_MARGIN_PCT: u8 = 3;
 const IR_PPAB_TRIGGER_C: f64 = 55.0;
-const WATCHDOG_STALE_HEARTBEAT_S: u64 = 15;
-const WATCHDOG_RECOVERY_MARGIN_C: f64 = 8.0;
-const WATCHDOG_STALL_MIN_TEMP_C: f64 = 70.0;
-const WATCHDOG_STALL_MIN_CMD_LEVEL: u8 = 25;
 const WALL_CLOCK_WAKE_JUMP_S: i64 = 15;
 const SLEEP_SLICE_MS: u64 = 250;
 
@@ -59,29 +59,6 @@ impl DaemonControl {
             register_ctrlc: true,
             startup_retry_secs: 0,
             on_ready: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct WatchdogSnapshot {
-    last_heartbeat: Instant,
-    cpu_temp_c: Option<f64>,
-    gpu_temp_c: Option<f64>,
-    actual_fans: Option<(u8, u8)>,
-    commanded_fans: Option<(u8, u8)>,
-    sensors_ever_ok: bool,
-}
-
-impl WatchdogSnapshot {
-    fn new() -> Self {
-        Self {
-            last_heartbeat: Instant::now(),
-            cpu_temp_c: None,
-            gpu_temp_c: None,
-            actual_fans: None,
-            commanded_fans: None,
-            sensors_ever_ok: false,
         }
     }
 }
@@ -209,131 +186,6 @@ fn interruptible_sleep(running: &AtomicBool, total: Duration) {
     }
 }
 
-fn spawn_watchdog(
-    cfg: &AppConfig,
-    running: Arc<AtomicBool>,
-    wmi_lock: Arc<Mutex<()>>,
-    snapshot: Arc<Mutex<WatchdogSnapshot>>,
-    emergency: Arc<AtomicBool>,
-    trigger_count: Arc<AtomicU32>,
-) -> thread::JoinHandle<()> {
-    let interval = Duration::from_secs(cfg.system.watchdog_interval_s.max(2));
-    let critical_temp = cfg.system.critical_temp_c;
-    let recovery_temp = critical_temp - WATCHDOG_RECOVERY_MARGIN_C;
-
-    thread::spawn(move || {
-        // Dedicated COM client on the watchdog thread (never shares IWbemServices across threads).
-        let wmi = match WmiClient::connect() {
-            Ok(c) if c.hpq_available() => c,
-            Ok(_) => {
-                tracing::error!("Watchdog: hpqBIntM erişilemedi; yalnızca log modunda çalışacak");
-                return;
-            }
-            Err(e) => {
-                tracing::error!("Watchdog: WMI bağlantısı kurulamadı ({e})");
-                return;
-            }
-        };
-
-        let mut stall_ticks: u32 = 0;
-
-        while running.load(Ordering::SeqCst) {
-            interruptible_sleep(&running, interval);
-            if !running.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let snap = match snapshot.lock() {
-                Ok(s) => s.clone(),
-                Err(_) => continue,
-            };
-
-            let heartbeat_stale =
-                snap.last_heartbeat.elapsed() > Duration::from_secs(WATCHDOG_STALE_HEARTBEAT_S);
-            let sensors_lost =
-                snap.sensors_ever_ok && snap.cpu_temp_c.is_none() && snap.gpu_temp_c.is_none();
-            let hot_cpu = snap.cpu_temp_c.map(|t| t >= critical_temp).unwrap_or(false);
-            let hot_gpu = snap.gpu_temp_c.map(|t| t >= critical_temp).unwrap_or(false);
-
-            let max_temp = match (snap.cpu_temp_c, snap.gpu_temp_c) {
-                (Some(c), Some(g)) => Some(c.max(g)),
-                (Some(c), None) => Some(c),
-                (None, Some(g)) => Some(g),
-                (None, None) => None,
-            };
-            let warm_for_stall = max_temp
-                .map(|t| t >= WATCHDOG_STALL_MIN_TEMP_C)
-                .unwrap_or(false);
-            let stall_now = match (snap.commanded_fans, snap.actual_fans) {
-                (Some((c1, c2)), Some((a1, a2))) => {
-                    warm_for_stall
-                        && ((c1 >= WATCHDOG_STALL_MIN_CMD_LEVEL && a1 == 0)
-                            || (c2 >= WATCHDOG_STALL_MIN_CMD_LEVEL && a2 == 0))
-                }
-                _ => false,
-            };
-            if stall_now {
-                stall_ticks = stall_ticks.saturating_add(1);
-            } else {
-                stall_ticks = 0;
-            }
-            let fan_stalled = stall_ticks >= 2;
-
-            let reason: Option<&'static str> = if hot_cpu {
-                Some("CPU kritik eşiği (>= critical_temp_c) aştı")
-            } else if hot_gpu {
-                Some("GPU kritik eşiği (>= critical_temp_c) aştı")
-            } else if heartbeat_stale {
-                Some("Ana döngü heartbeat zaman aşımı (>15s)")
-            } else if sensors_lost {
-                Some("Tüm sıcaklık sensörleri kayboldu")
-            } else if fan_stalled {
-                Some("Fan stall tespit edildi (sıcakken 0 RPM)")
-            } else {
-                None
-            };
-
-            let currently_emergency = emergency.load(Ordering::SeqCst);
-            if let Some(why) = reason {
-                if !currently_emergency {
-                    let msg = format!(
-                        "Watchdog ACİL DURUM: {why} | cpu={:?} gpu={:?} fans={:?} -> Max Fan (0x27=1)",
-                        snap.cpu_temp_c, snap.gpu_temp_c, snap.actual_fans
-                    );
-                    tracing::error!("{msg}");
-                    log_windows_event(EventLevel::Error, EVENT_ID_WATCHDOG_EMERGENCY, &msg);
-                    if let Ok(_guard) = wmi_lock.lock() {
-                        if let Err(e) = wmi.set_max_fan(true) {
-                            tracing::error!("Watchdog: 0x27 Max Fan açılamadı: {e}");
-                        }
-                    }
-                    emergency.store(true, Ordering::SeqCst);
-                    trigger_count.fetch_add(1, Ordering::SeqCst);
-                }
-            } else if currently_emergency {
-                let cpu_cool = snap.cpu_temp_c.map(|t| t <= recovery_temp).unwrap_or(false);
-                let gpu_cool = snap.gpu_temp_c.map(|t| t <= recovery_temp).unwrap_or(false);
-                let both_cool = snap
-                    .cpu_temp_c
-                    .map(|_| cpu_cool)
-                    .unwrap_or(true)
-                    && snap.gpu_temp_c.map(|_| gpu_cool).unwrap_or(true);
-                if both_cool && !heartbeat_stale && !sensors_lost && !fan_stalled {
-                    tracing::info!(
-                        "Watchdog normalleşti (<= {recovery_temp:.0}°C); Max Fan kapatılıyor (0x27=0)"
-                    );
-                    if let Ok(_guard) = wmi_lock.lock() {
-                        if let Err(e) = wmi.set_max_fan(false) {
-                            tracing::warn!("Watchdog: 0x27 Max Fan kapatılamadı: {e}");
-                        }
-                    }
-                    emergency.store(false, Ordering::SeqCst);
-                }
-            }
-        }
-    })
-}
-
 /// Verifies `0x2A` concurrent TDP readback after `0x29`.
 /// On AC: requires exact match.
 /// On DC: HP `8C99` BIOS intentionally clamps 35 W -> 30 W on battery, so `15..=target_w` is valid.
@@ -440,7 +292,9 @@ pub fn run_daemon_with_control(
                 if Instant::now() >= retry_deadline || !running.load(Ordering::SeqCst) {
                     return Err(format!("root\\WMI\\hpqBIntM erişilemedi: {note}").into());
                 }
-                tracing::warn!("WMI hpqBIntM henüz hazır değil ({note}); 2 sn sonra tekrar denenecek...");
+                tracing::warn!(
+                    "WMI hpqBIntM henüz hazır değil ({note}); 2 sn sonra tekrar denenecek..."
+                );
             }
             Err(e) => {
                 if Instant::now() >= retry_deadline || !running.load(Ordering::SeqCst) {
@@ -456,27 +310,45 @@ pub fn run_daemon_with_control(
     };
 
     let sys = wmi.read_system_info();
-    if !sys.product.eq_ignore_ascii_case(&cfg.system.expected_board_id) {
-        return Err(format!(
-            "Anakart uyuşmazlığı: beklenen='{}', algılanan='{}' — daemon başlatılmadı",
-            cfg.system.expected_board_id, sys.product
-        )
-        .into());
+    let sd = wmi.get_system_design_data()?;
+
+    // Enforce unified (board_id, thermal_policy, bios_version) compatibility policy BEFORE any write.
+    let identity = CompatibilityIdentity {
+        board_id: sys.product.clone(),
+        thermal_policy: sd.thermal_policy,
+        bios_version: sys.bios_version.clone(),
+    };
+    match evaluate_bios_compatibility(
+        &cfg.system.expected_board_id,
+        &cfg.system.verified_bios_versions,
+        cfg.system.bios_policy,
+        &identity,
+    ) {
+        WritePermission::Allowed => {}
+        WritePermission::AllowedWithWarning(msg) => {
+            tracing::warn!("{msg}");
+            log_windows_event(EventLevel::Warning, EVENT_ID_BIOS_CHANGED, &msg);
+        }
+        WritePermission::BlockedReadOnly(msg) => {
+            tracing::error!("{msg}");
+            log_windows_event(EventLevel::Error, EVENT_ID_BIOS_CHANGED, &msg);
+            return Err(msg.into());
+        }
     }
 
-    let sd = wmi.get_system_design_data()?;
-    if sd.thermal_policy != 1 {
-        return Err(format!(
-            "Beklenen Thermal Policy V1 yerine V{} döndü — daemon başlatılmadı",
-            sd.thermal_policy
-        )
-        .into());
+    let fan_mode = cfg.fan_mode_normalized();
+    if fan_mode == "curve" && !sd.sw_fan_control {
+        return Err(
+            "0x28 sw_fan_control=false — bu BIOS/anakartta yazılım fan eğrisi desteklenmiyor"
+                .into(),
+        );
     }
 
     // BIOS update guard (strictly read-only undervolt check; NEVER writes 0x37).
     let guard = bios_guard::check_readonly(
         &opts.state_path,
         &cfg.system.expected_board_id,
+        &cfg.system.verified_bios_versions,
         &sys.product,
         &sys.bios_version,
     );
@@ -496,12 +368,40 @@ pub fn run_daemon_with_control(
         log_windows_event(EventLevel::Warning, EVENT_ID_BIOS_CHANGED, &msg);
     } else {
         tracing::info!(
-            "BIOS Guard: {} ({}) | Undervolt(salt-okunur)={:?} mV",
+            "BIOS Guard: {} ({}, policy={:?}, allowlist={}) | Undervolt(salt-okunur)={:?} mV",
             sys.bios_version,
             guard.bios_status,
+            cfg.system.bios_policy,
+            guard.bios_in_verified_list,
             observed_uv_mv
         );
     }
+
+    let max_fan1 = cfg.fan.max_level;
+    let max_fan2 = cfg.max_fan2_level();
+    let (init_park1, init_park2) = compute_safe_park_levels(&cfg, None);
+
+    let wmi_lock = Arc::new(Mutex::new(()));
+    let wd_snapshot = Arc::new(Mutex::new(WatchdogSnapshot::new()));
+    let wd_shared = WatchdogShared::new(running.clone(), wmi_lock.clone(), wd_snapshot.clone());
+    let wd_cfg = WatchdogConfig::for_daemon(
+        cfg.system.watchdog_interval_s,
+        cfg.system.critical_temp_c,
+        cfg.system.no_sensor_startup_grace_s,
+        init_park1,
+        init_park2,
+        max_fan1,
+        max_fan2,
+    );
+    let wd_max_silence = Duration::from_secs(cfg.system.watchdog_interval_s.max(2) * 3 + 10);
+
+    // Start and verify independent watchdog BEFORE signaling SERVICE_RUNNING to SCM.
+    let wd_handle = spawn_watchdog_with_transport(wd_cfg, wd_shared.clone(), WmiClient::connect)
+        .map_err(|e| {
+            format!(
+                "Bağımsız Thermal Watchdog başlatılamadı (güvenlik gereği daemon durduruldu): {e}"
+            )
+        })?;
 
     // Notify Windows Service Control Manager (if running as a service) that startup succeeded.
     if let Some(on_ready) = ctrl.on_ready.take() {
@@ -519,20 +419,6 @@ pub fn run_daemon_with_control(
         }
     };
 
-    let wmi_lock = Arc::new(Mutex::new(()));
-    let wd_snapshot = Arc::new(Mutex::new(WatchdogSnapshot::new()));
-    let wd_emergency = Arc::new(AtomicBool::new(false));
-    let wd_triggers = Arc::new(AtomicU32::new(0));
-
-    let wd_handle = spawn_watchdog(
-        &cfg,
-        running.clone(),
-        wmi_lock.clone(),
-        wd_snapshot.clone(),
-        wd_emergency.clone(),
-        wd_triggers.clone(),
-    );
-
     let mut hub = SensorHub::new();
     let mut fan_state = FanControllerState::new();
     let poll_interval = Duration::from_millis(cfg.system.poll_interval_ms);
@@ -545,12 +431,8 @@ pub fn run_daemon_with_control(
     let mut last_status = Instant::now() - status_interval;
 
     let battery_floor = cfg.battery_floor_percent();
-    let max_fan1 = cfg.fan.max_level;
-    let max_fan2 = cfg.max_fan2_level();
-
-    let fan_mode = cfg.fan_mode_normalized();
     let fan_control_by_bios = fan_mode == "auto";
-    let mut pawnio_retries_left: u8 = if hub.is_pawnio_active() { 0 } else { 3 };
+    let mut pawnio_boot_retries_left: u8 = if hub.is_pawnio_active() { 0 } else { 3 };
     let mut last_pawnio_retry = Instant::now();
 
     let mut prev_on_ac: Option<bool> = None;
@@ -558,6 +440,8 @@ pub fn run_daemon_with_control(
     let mut max_fan_applied = false;
     let mut battery_drain_active = false;
     let mut ir_ppab_throttled = false;
+    let mut cpu_degraded_active = false;
+    let mut bios_auto_for_degraded = false;
     let mut last_written_fans: Option<(u8, u8)> = None;
     let mut consecutive_wmi_errors: u32 = 0;
     let mut total_wmi_errors: u32 = 0;
@@ -571,16 +455,20 @@ pub fn run_daemon_with_control(
     let mut last_on_ac = true;
 
     tracing::info!(
-        "victus-ctl daemon başladı | board={} | bios={} | fan_mode={fan_mode} | dual_fan={:?} (delta<={}) | gain={}W | bat_floor=%{} | watchdog={}°C/{}s | keepalive={}s | duration={}",
+        "victus-ctl daemon başladı | board={} | bios={} (policy={:?}) | fan_mode={fan_mode} | dual_fan={:?} (delta<={}) | gain={}W | bat_floor=%{} | watchdog={}°C/{}s (startup_grace={}s) | keepalive={}s | degraded_cpu={:?}/floor={} | duration={}",
         sys.product,
         sys.bios_version,
+        cfg.system.bios_policy,
         cfg.fan.dual_fan_mode,
         cfg.fan.max_fan_delta,
         cfg.power.smart_performance_gain_w,
         battery_floor,
         cfg.system.critical_temp_c,
         cfg.system.watchdog_interval_s,
+        cfg.system.no_sensor_startup_grace_s,
         cfg.system.keepalive_interval_s,
+        cfg.sensors.degraded_cpu_behavior,
+        cfg.sensors.degraded_cpu_floor_level,
         if opts.duration_secs == 0 {
             "süresiz".to_string()
         } else {
@@ -589,9 +477,13 @@ pub fn run_daemon_with_control(
     );
 
     while running.load(Ordering::SeqCst) {
-        if opts.duration_secs > 0 && run_started.elapsed() >= Duration::from_secs(opts.duration_secs)
+        if opts.duration_secs > 0
+            && run_started.elapsed() >= Duration::from_secs(opts.duration_secs)
         {
-            tracing::info!("Planlanan süre ({}s) tamamlandı; güvenli çıkış yapılıyor", opts.duration_secs);
+            tracing::info!(
+                "Planlanan süre ({}s) tamamlandı; güvenli çıkış yapılıyor",
+                opts.duration_secs
+            );
             break;
         }
 
@@ -633,13 +525,18 @@ pub fn run_daemon_with_control(
             );
         }
 
-        // Short boot-time retry for PawnIO (if driver finished loading after SCM started us).
-        if pawnio_retries_left > 0 && last_pawnio_retry.elapsed() >= Duration::from_secs(5) {
+        // Boot-time fast retry (5s x 3), then periodic recovery retry (30s) while degraded.
+        let retry_interval = if pawnio_boot_retries_left > 0 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(30)
+        };
+        if !hub.is_pawnio_active() && last_pawnio_retry.elapsed() >= retry_interval {
             last_pawnio_retry = Instant::now();
             if hub.retry_pawnio_if_needed() {
-                pawnio_retries_left = 0;
+                pawnio_boot_retries_left = 0;
             } else {
-                pawnio_retries_left = pawnio_retries_left.saturating_sub(1);
+                pawnio_boot_retries_left = pawnio_boot_retries_left.saturating_sub(1);
             }
         }
 
@@ -657,14 +554,61 @@ pub fn run_daemon_with_control(
 
         let on_ac = snap.battery.on_ac;
         last_on_ac = on_ac;
-        let cpu_temp = snap.cpu_effective_temp_c;
-        let gpu_temp = snap.gpu.as_ref().map(|g| g.temp_c);
-        let ir_temp = snap
-            .wmi_sensors
-            .iter()
-            .find(|s| s.index == 0)
-            .and_then(|s| s.temp_c)
-            .map(|t| t as f64);
+        // Strictly separated sensors (PCH/IR/GPU NEVER masquerade as CPU package die temp).
+        let cpu_temp = snap.temps.cpu_package_c;
+        let gpu_temp = snap.temps.gpu_c;
+        let ir_temp = snap.temps.chassis_ir_c;
+
+        // Track explicit CPU Degraded Mode transitions.
+        if snap.cpu_sensor_degraded && !cpu_degraded_active {
+            cpu_degraded_active = true;
+            let msg = format!(
+                "CPU Degraded Mode başladı: PawnIO IntelMSR erişilemiyor. Davranış={:?}, floor={}, GPU/IR sensörleri ayrı tutuluyor; CPU termal watchdog koruması devre dışı.",
+                cfg.sensors.degraded_cpu_behavior, cfg.sensors.degraded_cpu_floor_level
+            );
+            tracing::warn!("{msg}");
+            log_windows_event(EventLevel::Warning, EVENT_ID_CPU_DEGRADED, &msg);
+        } else if !snap.cpu_sensor_degraded && cpu_degraded_active {
+            cpu_degraded_active = false;
+            if bios_auto_for_degraded {
+                bios_auto_for_degraded = false;
+                prev_on_ac = None; // Re-apply 0x1A->0x22->0x29 with curve ownership restored
+                last_written_fans = None;
+                last_keepalive = Instant::now() - keepalive_interval;
+            }
+            tracing::info!("CPU Degraded Mode sona erdi: PawnIO IntelMSR tekrar aktif");
+        }
+
+        let want_bios_auto_for_degraded = cpu_degraded_active
+            && (cfg.sensors.degraded_cpu_behavior == DegradedCpuBehavior::BiosAuto
+                || !cfg.sensors.fallback_on_error);
+        if want_bios_auto_for_degraded && !bios_auto_for_degraded && !safe_mode_bios_auto {
+            let (park1, park2) = compute_safe_park_levels(&cfg, last_written_fans);
+            if let Ok(_g) = wmi_lock.lock() {
+                let mode = if on_ac {
+                    ThermalModeV1::Performance
+                } else {
+                    ThermalModeV1::Default
+                };
+                if wmi
+                    .restore_bios_auto_with_park(mode, park1, park2, max_fan1, max_fan2)
+                    .is_ok()
+                {
+                    bios_auto_for_degraded = true;
+                    last_written_fans = None;
+                    tracing::warn!(
+                        "CPU Degraded Mode (bios_auto): fan kontrolü güvenli park ({park1}00/{park2}00 RPM) ile BIOS Auto'ya devredildi"
+                    );
+                }
+            }
+        }
+
+        let effective_bios_fan_auto = fan_control_by_bios || bios_auto_for_degraded;
+        let degraded_cpu_floor = if cpu_degraded_active && !want_bios_auto_for_degraded {
+            Some(cfg.sensors.degraded_cpu_floor_level)
+        } else {
+            None
+        };
 
         if let Some(c) = cpu_temp {
             peak_cpu = Some(peak_cpu.map_or(c, |p| p.max(c)));
@@ -678,15 +622,15 @@ pub fn run_daemon_with_control(
 
         // AC <-> DC profile transitions, battery drain hysteresis & IR PPAB protection.
         let ac_changed = prev_on_ac != Some(on_ac);
-        let next_bat_drain =
-            battery_drain_next_state(battery_drain_active, on_ac, snap.battery.percent, battery_floor);
-        let bat_drain_changed = next_bat_drain != battery_drain_active;
-        let next_ir_ppab = ir_ppab_next_state(
-            ir_ppab_throttled,
+        let next_bat_drain = battery_drain_next_state(
+            battery_drain_active,
             on_ac,
-            ir_temp,
-            cfg.fan.ir_hysteresis_c,
+            snap.battery.percent,
+            battery_floor,
         );
+        let bat_drain_changed = next_bat_drain != battery_drain_active;
+        let next_ir_ppab =
+            ir_ppab_next_state(ir_ppab_throttled, on_ac, ir_temp, cfg.fan.ir_hysteresis_c);
         let ir_ppab_changed = next_ir_ppab != ir_ppab_throttled;
 
         let target_gain = if on_ac && !next_bat_drain {
@@ -711,7 +655,7 @@ pub fn run_daemon_with_control(
                     on_ac,
                     target_gain,
                     target_ppab,
-                    fan_control_by_bios,
+                    effective_bios_fan_auto,
                 ) {
                     Ok(_) => {
                         consecutive_wmi_errors = 0;
@@ -728,7 +672,10 @@ pub fn run_daemon_with_control(
                             if let Err(e) = bios_guard::save_state(&opts.state_path, &st) {
                                 tracing::warn!("state.json kaydedilemedi: {e}");
                             } else {
-                                tracing::info!("state.json güncellendi ({})", opts.state_path.display());
+                                tracing::info!(
+                                    "state.json güncellendi ({})",
+                                    opts.state_path.display()
+                                );
                             }
                             log_windows_event(
                                 EventLevel::Info,
@@ -744,19 +691,24 @@ pub fn run_daemon_with_control(
                     Err(e) => {
                         consecutive_wmi_errors = consecutive_wmi_errors.saturating_add(1);
                         total_wmi_errors = total_wmi_errors.saturating_add(1);
-                        tracing::error!("Güç profili uygulama hatası ({consecutive_wmi_errors}): {e}");
+                        tracing::error!(
+                            "Güç profili uygulama hatası ({consecutive_wmi_errors}): {e}"
+                        );
                     }
                 }
             } else if ir_ppab_changed || bat_drain_changed {
-                let res = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string()).and_then(|_g| {
-                    if ir_ppab_changed {
-                        wmi.set_gpu_power(true, target_ppab, 1, 87)
-                            .map_err(|e| format!("0x22 hata: {e}"))?;
-                    }
-                    wmi.set_smart_performance_gain(target_gain)
-                        .map_err(|e| format!("0x29 hata: {e}"))?;
-                    Ok(())
-                });
+                let res = wmi_lock
+                    .lock()
+                    .map_err(|_| "WMI kilidi".to_string())
+                    .and_then(|_g| {
+                        if ir_ppab_changed {
+                            wmi.set_gpu_power(true, target_ppab, 1, 87)
+                                .map_err(|e| format!("0x22 hata: {e}"))?;
+                        }
+                        wmi.set_smart_performance_gain(target_gain)
+                            .map_err(|e| format!("0x29 hata: {e}"))?;
+                        Ok(())
+                    });
                 match res {
                     Ok(()) => {
                         consecutive_wmi_errors = 0;
@@ -786,7 +738,9 @@ pub fn run_daemon_with_control(
                     Err(e) => {
                         consecutive_wmi_errors = consecutive_wmi_errors.saturating_add(1);
                         total_wmi_errors = total_wmi_errors.saturating_add(1);
-                        tracing::error!("Güç/IR/pil güncelleme hatası ({consecutive_wmi_errors}): {e}");
+                        tracing::error!(
+                            "Güç/IR/pil güncelleme hatası ({consecutive_wmi_errors}): {e}"
+                        );
                     }
                 }
             }
@@ -799,31 +753,37 @@ pub fn run_daemon_with_control(
         };
         let effective_ppab = on_ac && !ir_ppab_throttled;
 
-        let now_wd_emergency = wd_emergency.load(Ordering::SeqCst);
+        let now_wd_emergency = wd_shared.emergency.load(Ordering::SeqCst);
         if prev_wd_emergency && !now_wd_emergency {
-            tracing::info!("Watchdog acil durumu bitti; fan eğrisi ve keep-alive hemen yenileniyor");
+            tracing::info!(
+                "Watchdog acil durumu bitti; fan eğrisi ve keep-alive hemen yenileniyor"
+            );
             last_written_fans = None;
             last_keepalive = Instant::now() - keepalive_interval;
             max_fan_applied = false;
         }
         prev_wd_emergency = now_wd_emergency;
 
-        let eval = fan_state.step(&cfg.fan, cpu_temp, gpu_temp, ir_temp);
+        let eval = fan_state.step(&cfg.fan, cpu_temp, gpu_temp, ir_temp, degraded_cpu_floor);
         let target_pair = (eval.target_fan1_level, eval.target_fan2_level);
         let mut wrote_fan = false;
         let mut sent_keepalive = false;
 
-        if !safe_mode_bios_auto && !now_wd_emergency {
+        if !safe_mode_bios_auto && !now_wd_emergency && !bios_auto_for_degraded {
             match fan_mode {
                 "auto" => {
                     // BIOS owns fan curve via 0x1A bios_fan_auto=true; do not send 0x2E/0x10.
                 }
                 "max" => {
                     if !max_fan_applied {
-                        let res = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string()).and_then(|_g| {
-                            wmi.set_max_fan(true).map_err(|e| format!("0x27 hata: {e}"))?;
-                            Ok(())
-                        });
+                        let res = wmi_lock
+                            .lock()
+                            .map_err(|_| "WMI kilidi".to_string())
+                            .and_then(|_g| {
+                                wmi.set_max_fan(true)
+                                    .map_err(|e| format!("0x27 hata: {e}"))?;
+                                Ok(())
+                            });
                         match res {
                             Ok(()) => {
                                 max_fan_applied = true;
@@ -833,7 +793,9 @@ pub fn run_daemon_with_control(
                             Err(e) => {
                                 consecutive_wmi_errors = consecutive_wmi_errors.saturating_add(1);
                                 total_wmi_errors = total_wmi_errors.saturating_add(1);
-                                tracing::error!("Max Fan (0x27) hatası ({consecutive_wmi_errors}): {e}");
+                                tracing::error!(
+                                    "Max Fan (0x27) hatası ({consecutive_wmi_errors}): {e}"
+                                );
                             }
                         }
                     }
@@ -843,12 +805,21 @@ pub fn run_daemon_with_control(
                     let need_keepalive = last_keepalive.elapsed() >= keepalive_interval;
 
                     if need_keepalive {
-                        let res = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string()).and_then(|_g| {
-                            wmi.send_keepalive().map_err(|e| format!("0x10 hata: {e}"))?;
-                            wmi.set_fan_levels(target_pair.0, target_pair.1, max_fan1, max_fan2)
+                        let res = wmi_lock
+                            .lock()
+                            .map_err(|_| "WMI kilidi".to_string())
+                            .and_then(|_g| {
+                                wmi.send_keepalive()
+                                    .map_err(|e| format!("0x10 hata: {e}"))?;
+                                wmi.set_fan_levels(
+                                    target_pair.0,
+                                    target_pair.1,
+                                    max_fan1,
+                                    max_fan2,
+                                )
                                 .map_err(|e| format!("0x2E hata: {e}"))?;
-                            Ok(())
-                        });
+                                Ok(())
+                            });
                         match res {
                             Ok(()) => {
                                 last_keepalive = Instant::now();
@@ -862,15 +833,25 @@ pub fn run_daemon_with_control(
                             Err(e) => {
                                 consecutive_wmi_errors = consecutive_wmi_errors.saturating_add(1);
                                 total_wmi_errors = total_wmi_errors.saturating_add(1);
-                                tracing::error!("Keep-alive / 0x2E hatası ({consecutive_wmi_errors}): {e}");
+                                tracing::error!(
+                                    "Keep-alive / 0x2E hatası ({consecutive_wmi_errors}): {e}"
+                                );
                             }
                         }
                     } else if need_fan_write {
-                        let res = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string()).and_then(|_g| {
-                            wmi.set_fan_levels(target_pair.0, target_pair.1, max_fan1, max_fan2)
+                        let res = wmi_lock
+                            .lock()
+                            .map_err(|_| "WMI kilidi".to_string())
+                            .and_then(|_g| {
+                                wmi.set_fan_levels(
+                                    target_pair.0,
+                                    target_pair.1,
+                                    max_fan1,
+                                    max_fan2,
+                                )
                                 .map_err(|e| format!("0x2E hata: {e}"))?;
-                            Ok(())
-                        });
+                                Ok(())
+                            });
                         match res {
                             Ok(()) => {
                                 last_written_fans = Some(target_pair);
@@ -881,7 +862,9 @@ pub fn run_daemon_with_control(
                             Err(e) => {
                                 consecutive_wmi_errors = consecutive_wmi_errors.saturating_add(1);
                                 total_wmi_errors = total_wmi_errors.saturating_add(1);
-                                tracing::error!("Fan yazma (0x2E) hatası ({consecutive_wmi_errors}): {e}");
+                                tracing::error!(
+                                    "Fan yazma (0x2E) hatası ({consecutive_wmi_errors}): {e}"
+                                );
                             }
                         }
                     }
@@ -907,10 +890,32 @@ pub fn run_daemon_with_control(
             safe_mode_bios_auto = true;
         }
 
+        // Bidirectional supervision: if the watchdog thread died or stopped beating,
+        // drop immediately to SAFE_AUTO (never run unprotected!).
+        if !safe_mode_bios_auto && !wd_handle.is_healthy(wd_max_silence) {
+            let msg = format!(
+                "Watchdog sağlık kontrolü başarısız (sessizlik > {}s veya thread sonlandı)! Güvenli BIOS Auto moduna devrediliyor.",
+                wd_max_silence.as_secs()
+            );
+            tracing::error!("{msg}");
+            log_windows_event(EventLevel::Error, EVENT_ID_WMI_SAFE_FALLBACK, &msg);
+            let (park1, park2) = compute_safe_park_levels(&cfg, last_written_fans);
+            if let Ok(_g) = wmi_lock.lock() {
+                let mode = if on_ac {
+                    ThermalModeV1::Performance
+                } else {
+                    ThermalModeV1::Default
+                };
+                let _ = wmi.restore_bios_auto_with_park(mode, park1, park2, max_fan1, max_fan2);
+            }
+            safe_mode_bios_auto = true;
+        }
+
         if let Ok(mut s) = wd_snapshot.lock() {
             s.last_heartbeat = Instant::now();
-            s.cpu_temp_c = cpu_temp;
-            s.gpu_temp_c = gpu_temp;
+            s.cpu_package_c = cpu_temp;
+            s.gpu_c = gpu_temp;
+            s.ir_c = ir_temp;
             s.actual_fans = actual_fans;
             s.commanded_fans = last_written_fans;
             if cpu_temp.is_some() || gpu_temp.is_some() {
@@ -930,8 +935,10 @@ pub fn run_daemon_with_control(
                 .unwrap_or_else(|| "-".into());
             let mode_s = if safe_mode_bios_auto {
                 "SAFE_AUTO"
-            } else if wd_emergency.load(Ordering::SeqCst) {
+            } else if wd_shared.emergency.load(Ordering::SeqCst) {
                 "WD_MAX"
+            } else if cpu_degraded_active {
+                "DEG_CPU"
             } else if on_ac {
                 "AC/Perf"
             } else {
@@ -981,7 +988,7 @@ pub fn run_daemon_with_control(
         peak_cpu,
         peak_gpu,
         peak_ir,
-        wd_triggers.load(Ordering::SeqCst)
+        wd_shared.trigger_count.load(Ordering::SeqCst)
     );
     Ok(())
 }

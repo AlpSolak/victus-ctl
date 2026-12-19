@@ -28,12 +28,35 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 
 $ServiceName = 'victus-ctl'
 $SourceDir = $PSScriptRoot
-$SrcExe = Join-Path $SourceDir 'victus-ctl.exe'
-$SrcCfg = Join-Path $SourceDir 'config.toml'
-$SrcLic = Join-Path $SourceDir 'PAWNIO_MODULES_COPYING'
+
+function Resolve-SourceFile {
+    param([string[]]$Candidates)
+    foreach ($cand in $Candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath $cand)) {
+            return (Resolve-Path -LiteralPath $cand).Path
+        }
+    }
+    return $Candidates[0]
+}
+
+# Support BOTH flat Release ZIP layout (`$PSScriptRoot\victus-ctl.exe`)
+# AND git clone layout (`$PSScriptRoot\..\target\release\victus-ctl.exe`).
+$SrcExe = Resolve-SourceFile @(
+    (Join-Path $SourceDir 'victus-ctl.exe'),
+    (Join-Path $SourceDir '..\target\release\victus-ctl.exe'),
+    (Join-Path $SourceDir '..\dist\victus-ctl.exe')
+)
+$SrcCfg = Resolve-SourceFile @(
+    (Join-Path $SourceDir 'config.toml'),
+    (Join-Path $SourceDir '..\config.toml')
+)
+$SrcLic = Resolve-SourceFile @(
+    (Join-Path $SourceDir 'PAWNIO_MODULES_COPYING'),
+    (Join-Path $SourceDir '..\assets\PAWNIO_MODULES_COPYING')
+)
 
 if (-not (Test-Path -LiteralPath $SrcExe)) {
-    Write-Error "Kaynak dosya bulunamadi: $SrcExe"
+    Write-Error "Kaynak dosya bulunamadi: $SrcExe (Release ZIP veya 'cargo build --release' ciktisi gerekli)"
     exit 1
 }
 if (-not (Test-Path -LiteralPath $SrcCfg)) {
@@ -61,7 +84,7 @@ if (Test-Path $pawnKey) {
 }
 if ($null -eq $pawnVer -or [string]::IsNullOrWhiteSpace($pawnVer)) {
     Write-Warning "PawnIO kurulu degil. CPU die sicakligi icin onerilen: winget install --id namazso.PawnIO -e"
-    Write-Warning "PawnIO kurulmadan da servis WMI 0x23 PCH / NVML yedek hattiyla calismaya devam eder."
+    Write-Warning "PawnIO kurulmadan da servis acik CPU Degraded Mode (guvenli fan tabani + NVML GPU / WMI IR egrisi) ile calisir; tam CPU package sicakligi icin PawnIO onerilir."
 } else {
     Write-Host "PawnIO algilandi: v$pawnVer" -ForegroundColor Green
     $parsedVer = $null
@@ -83,7 +106,13 @@ if ($null -ne $existing) {
         $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
     }
     & sc.exe delete $ServiceName | Out-Null
-    Start-Sleep -Seconds 1
+    $deleteDeadline = (Get-Date).AddSeconds(15)
+    while ($null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+        if ((Get-Date) -ge $deleteDeadline) {
+            throw "Eski '$ServiceName' hizmeti 15 sn icinde SCM'den silinemedi (ERROR_SERVICE_MARKED_FOR_DELETE olasigi). Acik services.msc penceresi varsa kapatip tekrar deneyin."
+        }
+        Start-Sleep -Milliseconds 300
+    }
 }
 
 # --- Dosyalari Hedef Dizine Kopyala ---

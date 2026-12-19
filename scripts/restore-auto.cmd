@@ -18,7 +18,10 @@ set "EXE=%SCRIPT_DIR%victus-ctl.exe"
 set "CFG=%SCRIPT_DIR%config.toml"
 
 if not exist "%EXE%" (
-    if exist "C:\Program Files\victus-ctl\victus-ctl.exe" (
+    if exist "%SCRIPT_DIR%..\target\release\victus-ctl.exe" (
+        set "EXE=%SCRIPT_DIR%..\target\release\victus-ctl.exe"
+        set "CFG=%SCRIPT_DIR%..\config.toml"
+    ) else if exist "C:\Program Files\victus-ctl\victus-ctl.exe" (
         set "EXE=C:\Program Files\victus-ctl\victus-ctl.exe"
         set "CFG=C:\Program Files\victus-ctl\config.toml"
     ) else (

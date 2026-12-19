@@ -1,3 +1,4 @@
+use crate::wmi_bios::{HW_MAX_FAN1_LEVEL, HW_MAX_FAN2_LEVEL, HW_MIN_ACTIVE_LEVEL};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -23,12 +24,34 @@ pub struct AppConfig {
     pub undervolt: UndervoltConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiosPolicy {
+    #[default]
+    WarnAndVerify,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradedCpuBehavior {
+    #[default]
+    SafeFloor,
+    BiosAuto,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SystemConfig {
     pub expected_board_id: String,
+    #[serde(default)]
+    pub bios_policy: BiosPolicy,
+    #[serde(default = "default_verified_bios_versions")]
+    pub verified_bios_versions: Vec<String>,
     pub poll_interval_ms: u64,
     pub keepalive_interval_s: u64,
     pub watchdog_interval_s: u64,
+    #[serde(default = "default_no_sensor_startup_grace_s")]
+    pub no_sensor_startup_grace_s: u64,
     pub critical_temp_c: f64,
     #[serde(default = "default_max_consecutive_wmi_errors")]
     pub max_consecutive_wmi_errors: u32,
@@ -46,6 +69,10 @@ pub struct PowerConfig {
 pub struct SensorsConfig {
     pub primary_cpu: String,
     pub fallback_on_error: bool,
+    #[serde(default)]
+    pub degraded_cpu_behavior: DegradedCpuBehavior,
+    #[serde(default = "default_degraded_cpu_floor_level")]
+    pub degraded_cpu_floor_level: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -90,6 +117,18 @@ pub struct UndervoltConfig {
     pub recovery_offset_mv: i16,
 }
 
+fn default_verified_bios_versions() -> Vec<String> {
+    vec!["F.15".to_string()]
+}
+
+fn default_no_sensor_startup_grace_s() -> u64 {
+    20
+}
+
+fn default_degraded_cpu_floor_level() -> u8 {
+    28
+}
+
 fn default_max_consecutive_wmi_errors() -> u32 {
     3
 }
@@ -120,6 +159,27 @@ impl AppConfig {
         if self.system.poll_interval_ms < 250 || self.system.poll_interval_ms > 10_000 {
             return Err(ConfigError(
                 "system.poll_interval_ms 250..=10000 aralığında olmalıdır".into(),
+            ));
+        }
+        if self.system.watchdog_interval_s < 2 || self.system.watchdog_interval_s > 30 {
+            return Err(ConfigError(
+                "system.watchdog_interval_s 2..=30 aralığında olmalıdır".into(),
+            ));
+        }
+        if !(5..=120).contains(&self.system.no_sensor_startup_grace_s) {
+            return Err(ConfigError(
+                "system.no_sensor_startup_grace_s 5..=120 aralığında olmalıdır".into(),
+            ));
+        }
+        if self.system.bios_policy == BiosPolicy::Strict
+            && self
+                .system
+                .verified_bios_versions
+                .iter()
+                .all(|v| v.trim().is_empty())
+        {
+            return Err(ConfigError(
+                "system.bios_policy='strict' iken system.verified_bios_versions boş olamaz".into(),
             ));
         }
         if !(75.0..=105.0).contains(&self.system.critical_temp_c) {
@@ -156,15 +216,36 @@ impl AppConfig {
                 "power.max_battery_drain_pct 10..=40 aralığında olmalıdır".into(),
             ));
         }
-        if self.fan.min_active_level < 18 {
-            return Err(ConfigError(
-                "fan.min_active_level en az 18 (1800 RPM) olmalıdır".into(),
-            ));
+        if self.fan.min_active_level < HW_MIN_ACTIVE_LEVEL {
+            return Err(ConfigError(format!(
+                "fan.min_active_level en az {HW_MIN_ACTIVE_LEVEL} ({} RPM) olmalıdır",
+                HW_MIN_ACTIVE_LEVEL as u32 * 100
+            )));
+        }
+        if self.fan.max_level > HW_MAX_FAN1_LEVEL {
+            return Err(ConfigError(format!(
+                "fan.max_level ({}) mutlak donanım üst sınırını ({HW_MAX_FAN1_LEVEL}) aşıyor",
+                self.fan.max_level
+            )));
         }
         if self.fan.max_level < self.fan.min_active_level {
             return Err(ConfigError(
                 "fan.max_level, fan.min_active_level değerinden küçük olamaz".into(),
             ));
+        }
+        match self.fan.max_level.checked_add(self.fan.gpu_coupled_offset) {
+            Some(max_f2) if max_f2 <= HW_MAX_FAN2_LEVEL => {}
+            Some(max_f2) => {
+                return Err(ConfigError(format!(
+                    "fan.max_level ({}) + fan.gpu_coupled_offset ({}) = {max_f2}, mutlak Fan2 donanım üst sınırını ({HW_MAX_FAN2_LEVEL}) aşıyor",
+                    self.fan.max_level, self.fan.gpu_coupled_offset
+                )));
+            }
+            None => {
+                return Err(ConfigError(
+                    "fan.max_level + fan.gpu_coupled_offset taşma (overflow) oluşturuyor".into(),
+                ));
+            }
         }
         if self.fan.safe_exit_park_level < self.fan.min_active_level
             || self.fan.safe_exit_park_level > self.fan.max_level
@@ -172,6 +253,16 @@ impl AppConfig {
             return Err(ConfigError(format!(
                 "fan.safe_exit_park_level ({}) {}..={} aralığında olmalıdır",
                 self.fan.safe_exit_park_level, self.fan.min_active_level, self.fan.max_level
+            )));
+        }
+        if self.sensors.degraded_cpu_floor_level < self.fan.min_active_level
+            || self.sensors.degraded_cpu_floor_level > self.fan.max_level
+        {
+            return Err(ConfigError(format!(
+                "sensors.degraded_cpu_floor_level ({}) {}..={} aralığında olmalıdır",
+                self.sensors.degraded_cpu_floor_level,
+                self.fan.min_active_level,
+                self.fan.max_level
             )));
         }
         if !(self.fan.lambda_up > 0.0 && self.fan.lambda_up <= 1.0) {
@@ -227,7 +318,10 @@ impl AppConfig {
     }
 
     pub fn max_fan2_level(&self) -> u8 {
-        self.fan.max_level.saturating_add(self.fan.gpu_coupled_offset)
+        self.fan
+            .max_level
+            .saturating_add(self.fan.gpu_coupled_offset)
+            .min(HW_MAX_FAN2_LEVEL)
     }
 
     pub fn fan_mode_normalized(&self) -> &'static str {
@@ -236,19 +330,6 @@ impl AppConfig {
             "max" => "max",
             _ => "curve",
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_invalid_fan_mode() {
-        let mut cfg = AppConfig::load(Path::new("config.toml")).unwrap();
-        assert_eq!(cfg.fan_mode_normalized(), "curve");
-        cfg.fan.mode = "turbo_bogus".into();
-        assert!(cfg.validate().is_err());
     }
 }
 
@@ -296,4 +377,52 @@ fn validate_curve(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_fan_mode() {
+        let mut cfg = AppConfig::load(Path::new("config.toml")).unwrap();
+        assert_eq!(cfg.fan_mode_normalized(), "curve");
+        cfg.fan.mode = "turbo_bogus".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_hardware_fan_limit_violations() {
+        let base = AppConfig::load(Path::new("config.toml")).unwrap();
+
+        let mut over_f1 = base.clone();
+        over_f1.fan.max_level = 70;
+        assert!(over_f1.validate().is_err());
+
+        let mut over_f2 = base.clone();
+        over_f2.fan.max_level = 58;
+        over_f2.fan.gpu_coupled_offset = 5; // 63 > 61
+        assert!(over_f2.validate().is_err());
+
+        let mut under_min = base.clone();
+        under_min.fan.min_active_level = 17;
+        assert!(under_min.validate().is_err());
+
+        let mut bad_deg_low = base.clone();
+        bad_deg_low.sensors.degraded_cpu_floor_level = 15;
+        assert!(bad_deg_low.validate().is_err());
+
+        let mut bad_deg_high = base.clone();
+        bad_deg_high.sensors.degraded_cpu_floor_level = 60;
+        assert!(bad_deg_high.validate().is_err());
+
+        let mut bad_grace = base.clone();
+        bad_grace.system.no_sensor_startup_grace_s = 1;
+        assert!(bad_grace.validate().is_err());
+
+        let mut strict_empty = base;
+        strict_empty.system.bios_policy = BiosPolicy::Strict;
+        strict_empty.system.verified_bios_versions.clear();
+        assert!(strict_empty.validate().is_err());
+    }
 }

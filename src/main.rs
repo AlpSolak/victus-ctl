@@ -4,17 +4,21 @@ mod daemon;
 mod fan_curve;
 mod sensors;
 mod service;
+mod watchdog;
 mod wmi_bios;
 
-use crate::bios_guard::{log_windows_event, EventLevel};
-use crate::config::AppConfig;
+use crate::bios_guard::{
+    evaluate_bios_compatibility, is_bios_verified, log_windows_event, CompatibilityIdentity,
+    EventLevel, WritePermission,
+};
+use crate::config::{AppConfig, BiosPolicy, DegradedCpuBehavior};
 use crate::daemon::DaemonOptions;
 use crate::fan_curve::{apply_coupled_offset, FanControllerState};
 use crate::sensors::{read_battery_status, SensorHub};
 use crate::service::ServiceOptions;
 use crate::wmi_bios::{
     build_undervolt_payload, decode_voltage_offset, hex_bytes, is_process_elevated,
-    validate_fan_level, ThermalModeV1, WmiClient,
+    validate_fan_level, ThermalModeV1, WmiClient, HW_MAX_FAN1_LEVEL, HW_MAX_FAN2_LEVEL,
 };
 use clap::{Parser, Subcommand};
 use serde::Serialize;
@@ -268,7 +272,10 @@ fn main() {
     }
 }
 
-fn connect_for_write(config_path: &Path) -> Result<(AppConfig, WmiClient), Box<dyn std::error::Error>> {
+fn connect_for_write(
+    config_path: &Path,
+    allow_unverified_bios_recovery: bool,
+) -> Result<(AppConfig, WmiClient, String), Box<dyn std::error::Error>> {
     let cfg = AppConfig::load(config_path)?;
     if !is_process_elevated() {
         return Err("WMI yazma komutu için Yönetici (Admin) PowerShell gerekir".into());
@@ -281,14 +288,47 @@ fn connect_for_write(config_path: &Path) -> Result<(AppConfig, WmiClient), Box<d
         return Err(format!("root\\WMI\\hpqBIntM erişilemedi: {note}").into());
     }
     let sys = wmi.read_system_info();
-    if !sys.product.eq_ignore_ascii_case(&cfg.system.expected_board_id) {
-        return Err(format!(
-            "Anakart uyuşmazlığı: beklenen='{}', algılanan='{}' — güvenlik için yazma iptal edildi",
-            cfg.system.expected_board_id, sys.product
-        )
-        .into());
+    let sd = wmi.get_system_design_data()?;
+    let identity = CompatibilityIdentity {
+        board_id: sys.product.clone(),
+        thermal_policy: sd.thermal_policy,
+        bios_version: sys.bios_version.clone(),
+    };
+    if allow_unverified_bios_recovery {
+        if !sys
+            .product
+            .eq_ignore_ascii_case(&cfg.system.expected_board_id)
+        {
+            return Err(format!(
+                "Anakart uyuşmazlığı: beklenen='{}', algılanan='{}' — güvenlik için yazma iptal edildi",
+                cfg.system.expected_board_id, sys.product
+            )
+            .into());
+        }
+        if sd.thermal_policy != 1 {
+            return Err(format!(
+                "Beklenen Thermal Policy V1 yerine V{} döndü — güvenlik için yazma iptal edildi",
+                sd.thermal_policy
+            )
+            .into());
+        }
+    } else {
+        match evaluate_bios_compatibility(
+            &cfg.system.expected_board_id,
+            &cfg.system.verified_bios_versions,
+            cfg.system.bios_policy,
+            &identity,
+        ) {
+            WritePermission::Allowed => {}
+            WritePermission::AllowedWithWarning(msg) => {
+                eprintln!("UYARI: {msg}");
+            }
+            WritePermission::BlockedReadOnly(msg) => {
+                return Err(msg.into());
+            }
+        }
     }
-    Ok((cfg, wmi))
+    Ok((cfg, wmi, sys.bios_version))
 }
 
 fn run_set_mode(
@@ -297,7 +337,7 @@ fn run_set_mode(
     bios_fan_auto: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mode = ThermalModeV1::from_name(mode_name)?;
-    let (_cfg, wmi) = connect_for_write(config_path)?;
+    let (_cfg, wmi, _bios) = connect_for_write(config_path, false)?;
     let (payload, rep) = wmi.set_thermal_mode_v1(mode, bios_fan_auto)?;
     println!(
         "0x1A SetFanMode OK: mode={} (0x{:02X}) | bios_fan_auto={} | payload=[{}] | rc={} ({})",
@@ -323,10 +363,7 @@ fn run_set_gpu_power(
         "max" => (true, true, 1u8, 87u8),
         "balanced" => (true, false, 1u8, 87u8),
         other => {
-            return Err(format!(
-                "Geçersiz GPU preset: '{other}' (yalnızca: max, balanced)"
-            )
-            .into());
+            return Err(format!("Geçersiz GPU preset: '{other}' (yalnızca: max, balanced)").into());
         }
     };
     let ctgp = ctgp.unwrap_or(def_ctgp);
@@ -334,7 +371,7 @@ fn run_set_gpu_power(
     let d_state = d_state.unwrap_or(def_d);
     let gps = gps.unwrap_or(def_gps);
 
-    let (_cfg, wmi) = connect_for_write(config_path)?;
+    let (_cfg, wmi, _bios) = connect_for_write(config_path, false)?;
     let before = wmi.get_gpu_power().ok();
     let (payload, rep) = wmi.set_gpu_power(ctgp, ppab, d_state, gps)?;
     let after = wmi.get_gpu_power().ok();
@@ -368,17 +405,14 @@ fn run_set_gpu_power(
     Ok(())
 }
 
-fn run_set_power_gain(
-    config_path: &Path,
-    gain_w: u8,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run_set_power_gain(config_path: &Path, gain_w: u8) -> Result<(), Box<dyn std::error::Error>> {
     if gain_w > 15 {
         return Err(format!(
             "Smart Performance Gain={gain_w} W geçersiz (0..=15 W aralığında olmalıdır)"
         )
         .into());
     }
-    let (_cfg, wmi) = connect_for_write(config_path)?;
+    let (_cfg, wmi, _bios) = connect_for_write(config_path, false)?;
     let before = wmi.get_power_data_decoded().ok();
     let (base, target, payload, rep) = wmi.set_smart_performance_gain(gain_w)?;
     thread::sleep(Duration::from_millis(300));
@@ -440,9 +474,7 @@ fn run_set_battery_drain(
     let would_throttle = bat.on_ac && bat.percent.map(|p| p < requested_floor).unwrap_or(false);
 
     println!("Maximum Battery Drain (8C99 üzerinde SAF YAZILIMSAL eşik — WMI komutu YOK):");
-    println!(
-        "  İstenen eşik  : max_drain={drain_pct}% -> taban pil=%{requested_floor}"
-    );
+    println!("  İstenen eşik  : max_drain={drain_pct}% -> taban pil=%{requested_floor}");
     println!(
         "  config.toml   : max_drain={}% -> taban pil=%{configured_floor}",
         cfg.power.max_battery_drain_pct
@@ -473,10 +505,10 @@ fn run_set_fan(
     };
     let max_fan1 = cfg.fan.max_level;
     let max_fan2 = cfg.max_fan2_level();
-    validate_fan_level("fan1", fan1, max_fan1)?;
-    validate_fan_level("fan2", resolved_fan2, max_fan2)?;
+    validate_fan_level("fan1", fan1, max_fan1, HW_MAX_FAN1_LEVEL)?;
+    validate_fan_level("fan2", resolved_fan2, max_fan2, HW_MAX_FAN2_LEVEL)?;
 
-    let (_cfg, wmi) = connect_for_write(config_path)?;
+    let (_cfg, wmi, _bios) = connect_for_write(config_path, false)?;
     let before = wmi.get_fan_levels().ok();
     let rep = wmi.set_fan_levels(fan1, resolved_fan2, max_fan1, max_fan2)?;
     if wait_ms > 0 {
@@ -521,7 +553,7 @@ fn run_restore_auto(
     wait_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mode = ThermalModeV1::from_name(mode_name)?;
-    let (cfg, wmi) = connect_for_write(config_path)?;
+    let (cfg, wmi, _bios) = connect_for_write(config_path, true)?;
     let current_f1 = wmi.get_fan_levels().ok().map(|(f1, _)| f1).unwrap_or(0);
     let max_fan1 = cfg.fan.max_level;
     let max_fan2 = cfg.max_fan2_level();
@@ -529,8 +561,7 @@ fn run_restore_auto(
         .max(cfg.fan.safe_exit_park_level)
         .clamp(cfg.fan.min_active_level, max_fan1);
     let park2 = apply_coupled_offset(park1, cfg.fan.gpu_coupled_offset).min(max_fan2);
-    let (payload, rep) =
-        wmi.restore_bios_auto_with_park(mode, park1, park2, max_fan1, max_fan2)?;
+    let (payload, rep) = wmi.restore_bios_auto_with_park(mode, park1, park2, max_fan1, max_fan2)?;
     if wait_ms > 0 {
         thread::sleep(Duration::from_millis(wait_ms));
     }
@@ -570,7 +601,8 @@ fn run_undervolt(
     // Validate bounds and build exact 128-byte payload locally BEFORE opening WMI or Admin check.
     let payload = build_undervolt_payload(target_mv)?;
 
-    let (_cfg, wmi) = connect_for_write(config_path)?;
+    let (cfg, wmi, current_bios) = connect_for_write(config_path, !confirm_bios_write)?;
+    let bios_verified = is_bios_verified(&cfg.system.verified_bios_versions, &current_bios);
     let cap = wmi.get_bios_oc_monitor(0)?;
     let cap_flag = cap.data.get(2).copied().unwrap_or(0);
     let current = wmi.get_bios_oc_control(3)?;
@@ -583,6 +615,17 @@ fn run_undervolt(
     println!("========================================================================");
     println!(" victus-ctl undervolt — İZOLE BIOS KURTARMA (0x20008 / 0x37, ID=3)");
     println!("========================================================================");
+    println!(
+        "  BIOS Durumu   : {current_bios} | policy={:?} | allowlist={}",
+        cfg.system.bios_policy,
+        if bios_verified { "EVET" } else { "HAYIR!" }
+    );
+    if !bios_verified {
+        println!(
+            "  [UYARI] '{current_bios}' doğrulanmış BIOS listesinde ({:?}) değil!",
+            cfg.system.verified_bios_versions
+        );
+    }
     println!(
         "  0x35 Yetenek  : rc={} ({}) | data[2]={}",
         cap.return_code, cap.return_code_label, cap_flag
@@ -609,11 +652,19 @@ fn run_undervolt(
     );
 
     if !confirm_bios_write {
-        println!("\n  [DRY-RUN] --confirm-bios-write verilmediği için BIOS'a HİÇBİR ŞEY YAZILMADI.");
+        println!(
+            "\n  [DRY-RUN] --confirm-bios-write verilmediği için BIOS'a HİÇBİR ŞEY YAZILMADI."
+        );
         println!("  Gerçek yazım için (BIOS güncellemesi undervolt'u sıfırladıysa):");
         println!("    victus-ctl.exe undervolt --offset-mv {target_mv} --confirm-bios-write");
         println!("========================================================================");
         return Ok(());
+    }
+    if !bios_verified && cfg.system.bios_policy == BiosPolicy::Strict {
+        return Err(format!(
+            "BIOS '{current_bios}' doğrulanmış listede değil ve bios_policy='strict' aktif — 0x37 yazma engellendi"
+        )
+        .into());
     }
 
     let (_written, rep) = wmi.set_bios_voltage_offset(target_mv)?;
@@ -642,7 +693,10 @@ fn run_undervolt(
             log_windows_event(
                 EventLevel::Info,
                 1002,
-                &format!("victus-ctl undervolt uygulandı: {target_mv} mV (readback={} mV)", v.active_mv),
+                &format!(
+                    "victus-ctl undervolt uygulandı: {target_mv} mV (readback={} mV)",
+                    v.active_mv
+                ),
             );
             if !matched {
                 return Err(format!(
@@ -661,8 +715,8 @@ fn run_undervolt(
 }
 
 fn run_probe(
-    config_path: &PathBuf,
-    state_path: &PathBuf,
+    config_path: &Path,
+    state_path: &Path,
     watch: bool,
     interval_ms: u64,
     as_json: bool,
@@ -680,6 +734,7 @@ fn run_probe(
     let guard = bios_guard::check_readonly(
         state_path,
         &cfg.system.expected_board_id,
+        &cfg.system.verified_bios_versions,
         &sys.product,
         &sys.bios_version,
     );
@@ -724,13 +779,9 @@ fn run_probe(
         None
     };
     let fan_types_hex = if hpq_available {
-        wmi.get_fan_types().ok().map(|r| {
-            format!(
-                "rc={} [{}]",
-                r.return_code,
-                hex_bytes(&r.data, 12)
-            )
-        })
+        wmi.get_fan_types()
+            .ok()
+            .map(|r| format!("rc={} [{}]", r.return_code, hex_bytes(&r.data, 12)))
     } else {
         None
     };
@@ -790,18 +841,20 @@ fn run_probe(
         cfg.power.max_battery_drain_pct,
         cfg.sensors.fallback_on_error,
     );
-    let ir_temp = sensors
-        .wmi_sensors
-        .iter()
-        .find(|s| s.index == 0)
-        .and_then(|s| s.temp_c)
-        .map(|t| t as f64);
-    let gpu_temp = sensors.gpu.as_ref().map(|g| g.temp_c);
+    let degraded_floor = if sensors.cpu_sensor_degraded
+        && cfg.sensors.fallback_on_error
+        && cfg.sensors.degraded_cpu_behavior == DegradedCpuBehavior::SafeFloor
+    {
+        Some(cfg.sensors.degraded_cpu_floor_level)
+    } else {
+        None
+    };
     let curve_dry_run = FanControllerState::evaluate_dry_run(
         &cfg.fan,
-        sensors.cpu_effective_temp_c,
-        gpu_temp,
-        ir_temp,
+        sensors.temps.cpu_package_c,
+        sensors.temps.gpu_c,
+        sensors.temps.chassis_ir_c,
+        degraded_floor,
     );
 
     let report = ProbeReport {
@@ -833,7 +886,7 @@ fn run_probe(
 
 fn run_watch(
     cfg: &AppConfig,
-    state_path: &PathBuf,
+    state_path: &Path,
     elevated: bool,
     wmi: &WmiClient,
     hub: &mut SensorHub,
@@ -843,6 +896,7 @@ fn run_watch(
     let guard = bios_guard::check_readonly(
         state_path,
         &cfg.system.expected_board_id,
+        &cfg.system.verified_bios_versions,
         &sys.product,
         &sys.bios_version,
     );
@@ -859,7 +913,11 @@ fn run_watch(
         sys.product,
         sys.bios_version,
         if elevated { "EVET" } else { "HAYIR" },
-        if wmi.hpq_available() { "OK" } else { "ERİŞİLEMEDİ" },
+        if wmi.hpq_available() {
+            "OK"
+        } else {
+            "ERİŞİLEMEDİ"
+        },
         guard.bios_status
     );
     println!(
@@ -872,7 +930,18 @@ fn run_watch(
     );
     println!(
         "{:<10} {:>7} {:>7} {:>12} {:>6} {:>4} {:>4} {:>4} {:>4} {:>11} {:>7} {:>13}",
-        "TS", "CPU°C", "EWMA°C", "GPU°C/L%/W", "ACPI°", "IR°", "Amb°", "PCH°", "VR°", "FAN1/FAN2", "AC/BAT", "DRY_TGT(1/2)"
+        "TS",
+        "CPU°C",
+        "EWMA°C",
+        "GPU°C/L%/W",
+        "ACPI°",
+        "IR°",
+        "Amb°",
+        "PCH°",
+        "VR°",
+        "FAN1/FAN2",
+        "AC/BAT",
+        "DRY_TGT(1/2)"
     );
     println!("{}", "-".repeat(108));
 
@@ -913,20 +982,26 @@ fn run_watch(
             None
         };
 
+        let degraded_floor = if snap.cpu_sensor_degraded
+            && cfg.sensors.fallback_on_error
+            && cfg.sensors.degraded_cpu_behavior == DegradedCpuBehavior::SafeFloor
+        {
+            Some(cfg.sensors.degraded_cpu_floor_level)
+        } else {
+            None
+        };
         let eval = fan_state.step(
             &cfg.fan,
-            snap.cpu_effective_temp_c,
+            snap.temps.cpu_package_c,
             gpu_temp,
             ir.map(|x| x as f64),
+            degraded_floor,
         );
 
         let ts = unix_hms();
-        let cpu_s = match snap.pawnio.reading.as_ref() {
-            Some(r) => format!("{:.0}", r.cpu_package_temp_c),
-            None => snap
-                .cpu_effective_temp_c
-                .map(|t| format!("~{t:.0}*"))
-                .unwrap_or_else(|| "N/A".into()),
+        let cpu_s = match snap.temps.cpu_package_c {
+            Some(t) => format!("{t:.0}"),
+            None => "DEG".into(),
         };
         let ewma_s = eval
             .ewma_cpu_c
@@ -996,7 +1071,11 @@ fn print_report(r: &ProbeReport, cfg: &AppConfig) {
     println!("\n[1] SİSTEM VE YETKİ");
     println!(
         "  Yönetici (Admin)  : {}",
-        if r.elevated { "EVET" } else { "HAYIR (WMI hpqBIntM ve PawnIO için Admin gerekir)" }
+        if r.elevated {
+            "EVET"
+        } else {
+            "HAYIR (WMI hpqBIntM ve PawnIO için Admin gerekir)"
+        }
     );
     println!(
         "  Anakart           : {} {} (Rev {}) [beklenen: {}, eşleşme: {}]",
@@ -1004,7 +1083,11 @@ fn print_report(r: &ProbeReport, cfg: &AppConfig) {
         r.system.product,
         r.system.board_version,
         r.bios_guard.expected_board_id,
-        if r.bios_guard.board_matches { "EVET" } else { "HAYIR!" }
+        if r.bios_guard.board_matches {
+            "EVET"
+        } else {
+            "HAYIR!"
+        }
     );
     println!(
         "  BIOS              : {} {} ({}) — {}",
@@ -1013,10 +1096,24 @@ fn print_report(r: &ProbeReport, cfg: &AppConfig) {
         r.system.bios_release_date,
         r.bios_guard.bios_status
     );
+    println!(
+        "  BIOS Allowlist    : policy={:?} | doğrulandı={} | liste={:?}",
+        cfg.system.bios_policy,
+        if r.bios_guard.bios_in_verified_list {
+            "EVET"
+        } else {
+            "HAYIR!"
+        },
+        cfg.system.verified_bios_versions
+    );
     println!("  CPU               : {}", r.system.cpu_name);
     println!(
         "  Güç / Pil         : {} | Pil: {} | Max Drain Config: {}% (taban eşik: {}%)",
-        if r.sensors.battery.on_ac { "AC" } else { "Pil (DC)" },
+        if r.sensors.battery.on_ac {
+            "AC"
+        } else {
+            "Pil (DC)"
+        },
         r.sensors
             .battery
             .percent
@@ -1045,7 +1142,10 @@ fn print_report(r: &ProbeReport, cfg: &AppConfig) {
                 sd.default_concurrent_tdp,
                 sd.gpu_modes_mask
             );
-            println!("                      raw[0..16] = {}", hex_bytes(&sd.raw_prefix, 16));
+            println!(
+                "                      raw[0..16] = {}",
+                hex_bytes(&sd.raw_prefix, 16)
+            );
         }
         if let Some(ref gp) = r.gpu_power {
             println!(
@@ -1121,12 +1221,13 @@ fn print_report(r: &ProbeReport, cfg: &AppConfig) {
         );
     }
     println!(
-        "  Etkin CPU Kaynağı : {} -> {}",
-        r.sensors.cpu_effective_source,
+        "  CPU Package Kaynak: {} -> {}",
+        r.sensors.cpu_source_label,
         r.sensors
-            .cpu_effective_temp_c
+            .temps
+            .cpu_package_c
             .map(|t| format!("{t:.1} °C"))
-            .unwrap_or_else(|| "N/A".into())
+            .unwrap_or_else(|| "N/A (Degraded Mode)".into())
     );
     if let Some(ref g) = r.sensors.gpu {
         println!(
@@ -1233,7 +1334,10 @@ fn decode_oc_entry(id: u16, rc: u32, rc_label: &str, data: &[u8]) -> String {
     }
     match id {
         0 | 1 if data.len() >= 6 => {
-            format!("def={} act={} min={} max={}", data[2], data[3], data[4], data[5])
+            format!(
+                "def={} act={} min={} max={}",
+                data[2], data[3], data[4], data[5]
+            )
         }
         3 => match decode_voltage_offset(data) {
             Some(v) => format!(

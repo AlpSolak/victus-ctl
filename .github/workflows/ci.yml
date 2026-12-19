@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  check-test-build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --verbose
+
+      - name: Verify 0x37 undervolt isolation
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path src/daemon.rs,src/watchdog.rs,src/service.rs -Pattern 'OP_OC_SET|set_bios_voltage_offset|build_undervolt_payload'
+          if ($hits) {
+            Write-Error "0x37 undervolt symbol leaked into background modules: $hits"
+            exit 1
+          }
+
+      - name: Validate PowerShell script syntax (AST)
+        shell: pwsh
+        run: |
+          $errorsTotal = 0
+          foreach ($file in Get-ChildItem -Path scripts -Filter '*.ps1') {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              Write-Error "$($file.Name): $($errors -join '; ')"
+              $errorsTotal += $errors.Count
+            }
+          }
+          if ($errorsTotal -gt 0) { exit 1 }

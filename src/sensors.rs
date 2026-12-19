@@ -1,4 +1,4 @@
-use crate::wmi_bios::{AcpiThermalZone, WmiClient};
+use crate::wmi_bios::{AcpiThermalZone, BiosTransport, WmiClient};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::Nvml;
 use serde::Serialize;
@@ -9,12 +9,12 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERI
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     KEY_WOW64_64KEY,
 };
+use windows::Win32::System::IO::DeviceIoControl;
 
 // Signed PawnIO IntelMSR module embedded directly into the executable
 // (eliminates OmenCore's missing external `drivers\IntelMSR.bin` bug in portable mode).
@@ -227,7 +227,9 @@ impl PawnIoSensor {
         };
         if !ok {
             let code = unsafe { GetLastError().0 };
-            return Err(format!("ioctl_read_msr(0x{msr:X}) başarısız (Win32={code})"));
+            return Err(format!(
+                "ioctl_read_msr(0x{msr:X}) başarısız (Win32={code})"
+            ));
         }
         if returned < 8 {
             return Err(format!(
@@ -370,18 +372,76 @@ pub struct WmiSensorEntry {
     pub temp_c: Option<u8>,
 }
 
+/// Strictly typed thermal measurements — secondary zones (PCH, IR, GPU) are NEVER
+/// disguised as `cpu_package_c`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TypedTemperatures {
+    /// IntelMSR CPU package die temperature (ONLY from PawnIO).
+    pub cpu_package_c: Option<f64>,
+    /// Dedicated GPU die temperature (ONLY from NVML).
+    pub gpu_c: Option<f64>,
+    /// Chassis / IR temperature from WMI `0x23[0]`.
+    pub chassis_ir_c: Option<f64>,
+    /// PCH temperature from WMI `0x23[2]` (diagnostic/auxiliary only; sits ~76-78 C at idle).
+    pub pch_c: Option<f64>,
+}
+
+#[cfg(test)]
+impl TypedTemperatures {
+    pub fn has_primary_die_temp(&self) -> bool {
+        self.cpu_package_c.is_some() || self.gpu_c.is_some()
+    }
+
+    pub fn has_any_temp(&self) -> bool {
+        self.cpu_package_c.is_some()
+            || self.gpu_c.is_some()
+            || self.chassis_ir_c.is_some()
+            || self.pch_c.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SensorSnapshot {
     pub pawnio: PawnIoDiagnostics,
-    pub cpu_fallback_used: bool,
-    pub cpu_effective_temp_c: Option<f64>,
-    pub cpu_effective_source: String,
+    pub temps: TypedTemperatures,
+    pub cpu_sensor_degraded: bool,
+    pub cpu_source_label: String,
     pub gpu: Option<GpuReading>,
     pub gpu_error: Option<String>,
     pub wmi_sensors: Vec<WmiSensorEntry>,
     pub acpi_zones: Vec<AcpiThermalZone>,
     pub acpi_error: Option<String>,
     pub battery: BatteryStatus,
+}
+
+/// Maps raw sensor readings into strictly separated thermal channels.
+/// PCH (`0x23[2]`), IR (`0x23[0]`), and GPU (`NVML`) NEVER populate `cpu_package_c`.
+pub fn build_typed_temperatures(
+    pawnio: &PawnIoDiagnostics,
+    wmi_sensors: &[WmiSensorEntry],
+    gpu: &Option<GpuReading>,
+) -> TypedTemperatures {
+    let cpu_package_c = pawnio.reading.as_ref().map(|r| r.cpu_package_temp_c);
+    let gpu_c = gpu.as_ref().map(|g| g.temp_c);
+    let chassis_ir_c = wmi_sensors
+        .iter()
+        .find(|s| s.index == 0)
+        .and_then(|s| s.temp_c)
+        .filter(|&t| t > 10 && t < 120)
+        .map(|t| t as f64);
+    let pch_c = wmi_sensors
+        .iter()
+        .find(|s| s.index == 2)
+        .and_then(|s| s.temp_c)
+        .filter(|&t| t > 10 && t < 120)
+        .map(|t| t as f64);
+
+    TypedTemperatures {
+        cpu_package_c,
+        gpu_c,
+        chassis_ir_c,
+        pch_c,
+    }
 }
 
 pub struct SensorHub {
@@ -413,10 +473,10 @@ impl SensorHub {
 
     /// Lightweight polling path for the daemon loop:
     /// reads only WMI 0x23[0] (IR) and skips 0x23[1..=7] + stuck ACPI WQL query.
-    /// Reads 0x23[2] (PCH) only when PawnIO is unavailable and fallback is enabled.
+    /// Reads 0x23[2] (PCH) solely as auxiliary telemetry when PawnIO is unavailable.
     pub fn sample_daemon_fast(
         &mut self,
-        wmi: Option<&WmiClient>,
+        wmi: Option<&dyn BiosTransport>,
         max_battery_drain_pct: u8,
         fallback_on_error: bool,
     ) -> SensorSnapshot {
@@ -457,15 +517,16 @@ impl SensorHub {
             }
         }
 
-        let (cpu_effective_temp_c, cpu_effective_source, cpu_fallback_used) =
-            self.resolve_cpu_temp(&pawnio, &wmi_sensors, &gpu, fallback_on_error);
+        let temps = build_typed_temperatures(&pawnio, &wmi_sensors, &gpu);
+        let (cpu_sensor_degraded, cpu_source_label) =
+            self.evaluate_cpu_sensor_state(&pawnio, &temps);
         let battery = read_battery_status(max_battery_drain_pct);
 
         SensorSnapshot {
             pawnio,
-            cpu_fallback_used,
-            cpu_effective_temp_c,
-            cpu_effective_source,
+            temps,
+            cpu_sensor_degraded,
+            cpu_source_label,
             gpu,
             gpu_error,
             wmi_sensors,
@@ -475,65 +536,29 @@ impl SensorHub {
         }
     }
 
-    fn resolve_cpu_temp(
+    fn evaluate_cpu_sensor_state(
         &mut self,
         pawnio: &PawnIoDiagnostics,
-        wmi_sensors: &[WmiSensorEntry],
-        gpu: &Option<GpuReading>,
-        fallback_on_error: bool,
-    ) -> (Option<f64>, String, bool) {
-        if let Some(ref r) = pawnio.reading {
+        temps: &TypedTemperatures,
+    ) -> (bool, String) {
+        if temps.cpu_package_c.is_some() {
             if self.fallback_warn_emitted {
-                tracing::info!("PawnIO IntelMSR sensörü tekrar aktif");
+                tracing::info!("PawnIO IntelMSR sensörü tekrar aktif; CPU Degraded Mode sona erdi");
                 self.fallback_warn_emitted = false;
             }
-            (
-                Some(r.cpu_package_temp_c),
-                "PawnIO (IntelMSR package die)".into(),
-                false,
-            )
-        } else if fallback_on_error {
+            (false, "PawnIO (IntelMSR package die)".into())
+        } else {
             if !self.fallback_warn_emitted {
                 tracing::warn!(
-                    "PawnIO erişilemedi ({}); sürücüsüz yedek sıcaklık hattına düşülüyor",
+                    "PawnIO erişilemedi ({}); CPU Degraded Mode aktif (PCH/IR/GPU sıcaklığı CPU olarak kullanılmıyor)",
                     pawnio.status_message
                 );
                 self.fallback_warn_emitted = true;
             }
-            // Prefer WMI 0x23 PCH (idx=2) or IR (idx=0) over stuck 27.9 C ACPI zone.
-            let pch = wmi_sensors
-                .iter()
-                .find(|s| s.index == 2)
-                .and_then(|s| s.temp_c)
-                .filter(|&t| t > 10 && t < 120);
-            let ir = wmi_sensors
-                .iter()
-                .find(|s| s.index == 0)
-                .and_then(|s| s.temp_c)
-                .filter(|&t| t > 10 && t < 120);
-            if let Some(t) = pch {
-                (
-                    Some(t as f64),
-                    "FALLBACK: WMI 0x23[2] PCH (PawnIO erişilemez)".into(),
-                    true,
-                )
-            } else if let Some(t) = ir {
-                (
-                    Some(t as f64),
-                    "FALLBACK: WMI 0x23[0] IR (PawnIO erişilemez)".into(),
-                    true,
-                )
-            } else if let Some(ref g) = gpu {
-                (
-                    Some(g.temp_c),
-                    "FALLBACK: NVML GPU (PawnIO/WMI erişilemez)".into(),
-                    true,
-                )
-            } else {
-                (None, "YOK (tüm sensörler erişilemez)".into(), true)
-            }
-        } else {
-            (None, "YOK (fallback kapalı)".into(), false)
+            (
+                true,
+                "YOK — CPU DEGRADED MODE (PawnIO erişilemez; PCH/IR/GPU ayrı tutulur)".into(),
+            )
         }
     }
 
@@ -541,7 +566,7 @@ impl SensorHub {
         &mut self,
         wmi: Option<&WmiClient>,
         max_battery_drain_pct: u8,
-        fallback_on_error: bool,
+        _fallback_on_error: bool,
     ) -> SensorSnapshot {
         let pawnio = self.pawnio.diagnostics();
         let (gpu, gpu_error) = self.nvml.read();
@@ -586,16 +611,17 @@ impl SensorHub {
             }
         }
 
-        let (cpu_effective_temp_c, cpu_effective_source, cpu_fallback_used) =
-            self.resolve_cpu_temp(&pawnio, &wmi_sensors, &gpu, fallback_on_error);
+        let temps = build_typed_temperatures(&pawnio, &wmi_sensors, &gpu);
+        let (cpu_sensor_degraded, cpu_source_label) =
+            self.evaluate_cpu_sensor_state(&pawnio, &temps);
 
         let battery = read_battery_status(max_battery_drain_pct);
 
         SensorSnapshot {
             pawnio,
-            cpu_fallback_used,
-            cpu_effective_temp_c,
-            cpu_effective_source,
+            temps,
+            cpu_sensor_degraded,
+            cpu_source_label,
             gpu,
             gpu_error,
             wmi_sensors,
@@ -665,4 +691,67 @@ fn version_ge_2_1_0(v: &str) -> bool {
     let minor = parts.next().unwrap_or(0);
     let patch = parts.next().unwrap_or(0);
     (major, minor, patch) >= (2, 1, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_pawnio() -> PawnIoDiagnostics {
+        PawnIoDiagnostics {
+            installed_version: None,
+            meets_min_version_2_1_0: false,
+            device_opened: false,
+            module_loaded: false,
+            status_message: "missing".into(),
+            reading: None,
+        }
+    }
+
+    #[test]
+    fn pch_ir_gpu_never_masquerade_as_cpu_package_temp() {
+        let wmi = vec![
+            WmiSensorEntry {
+                index: 0,
+                name: "IR / Chassis",
+                return_code: 0,
+                temp_c: Some(51),
+            },
+            WmiSensorEntry {
+                index: 2,
+                name: "PCH",
+                return_code: 0,
+                temp_c: Some(78),
+            },
+        ];
+        let gpu = Some(GpuReading {
+            name: "RTX 4060".into(),
+            temp_c: 52.0,
+            utilization_pct: Some(5),
+            power_w: Some(8.0),
+        });
+
+        let without_pawnio = build_typed_temperatures(&empty_pawnio(), &wmi, &gpu);
+        assert_eq!(without_pawnio.cpu_package_c, None);
+        assert_eq!(without_pawnio.gpu_c, Some(52.0));
+        assert_eq!(without_pawnio.chassis_ir_c, Some(51.0));
+        assert_eq!(without_pawnio.pch_c, Some(78.0));
+        assert!(without_pawnio.has_primary_die_temp());
+
+        let mut with_pawnio = empty_pawnio();
+        with_pawnio.reading = Some(PawnIoReading {
+            cpu_package_temp_c: 67.0,
+            tj_max_c: 100,
+            throttle_reason: None,
+        });
+        let full = build_typed_temperatures(&with_pawnio, &wmi, &gpu);
+        assert_eq!(full.cpu_package_c, Some(67.0));
+        assert_eq!(full.gpu_c, Some(52.0));
+        assert_eq!(full.chassis_ir_c, Some(51.0));
+        assert_eq!(full.pch_c, Some(78.0));
+
+        let none_all = build_typed_temperatures(&empty_pawnio(), &[], &None);
+        assert!(!none_all.has_primary_die_temp());
+        assert!(!none_all.has_any_temp());
+    }
 }

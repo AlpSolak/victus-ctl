@@ -1,5 +1,7 @@
 # victus-ctl
 
+[![CI](https://github.com/AlpSolak/victus-ctl/actions/workflows/ci.yml/badge.svg)](https://github.com/AlpSolak/victus-ctl/actions/workflows/ci.yml)
+
 Ultra-lightweight, headless Rust replacement for **OMEN Gaming Hub (OGH)** on the **HP Victus 16-r1xxx** (`BaseBoard = 8C99`, Thermal Policy `V1`).
 
 Built for clean Windows 10/11 (including Tiny11) installs **without installing OGH** and with **Secure Boot enabled**. Uses only the built-in HP BIOS WMI mailbox (`root\WMI\hpqBIntM`) plus the Microsoft-signed [PawnIO](https://github.com/namazso/PawnIO) driver for read-only CPU package temperature.
@@ -20,12 +22,13 @@ Built for clean Windows 10/11 (including Tiny11) installs **without installing O
   - Arbitrary number of `(temp_c, level)` curve points with 100 RPM (`1 level`) piecewise-linear interpolation.
   - Asymmetric EWMA (`lambda_up = 0.25`, `lambda_down = 0.08`), `±1.5°C` hysteresis, slew-rate limiting (`+400 / -200 RPM` per tick).
   - Supports both **`coupled`** (`Fan2 = Fan1 + 3`, default, matches OGH `0x2F` table) and **`independent`** dual-fan modes (verified working on `8C99` firmware, guarded by `max_fan_delta = 10` which only raises the cooler fan).
-  - Hard-blocks forbidden fan levels `1..=17` (`100..=1700 RPM`); only `0` or `18..=58` (`Fan2` up to `61`) are allowed.
+  - Hard-blocks forbidden fan levels `1..=17` (`100..=1700 RPM`) and enforces absolute `8C99` hardware ceilings (`HW_MAX_FAN1_LEVEL = 58`, `HW_MAX_FAN2_LEVEL = 61`) in both `config.toml` validation and the final WMI layer.
   - Separate **25 s `0x10` keep-alive + `0x2E` refresh** prevents the HP EC failsafe timer from locking fans to 100% after 1–2 minutes.
-- **Safety & Reliability:**
-  - Independent **5 s Thermal Watchdog** on its own COM thread (`>= 95°C`, stale heartbeat `> 15 s`, sensor loss, or fan stall while warm → `Max Fan 0x27=1`).
-  - Automatic fallback from PawnIO (`IntelMSR`) to `WMI 0x23[2] PCH` / `NVML` if PawnIO is absent or blocked.
-  - Native **Windows Service** (`sc.exe` / `New-Service`, `LocalSystem`, `Winmgmt` dependency, `STOP`/`SHUTDOWN`/`PRESHUTDOWN`/`POWEREVENT`, `2 MB` log rotation, `sc failure` auto-restart).
+- **Safety & Reliability (`v1.1.0` Hardened):**
+  - **Independent, supervised 5 s Thermal Watchdog** (`src/watchdog.rs`) on its own COM thread: synchronous startup handshake (daemon will not start unprotected), runtime reconnect, bidirectional heartbeat monitoring (main loop drops to `SAFE_AUTO` if watchdog dies/stalls), startup no-sensor grace (`no_sensor_startup_grace_s = 20`), and bounded `wmi_lock` bypass so a hung main thread can never block emergency `Max Fan (0x27=1)`.
+  - **Strictly typed sensors & explicit CPU Degraded Mode:** `cpu_package_c` (PawnIO), `gpu_c` (NVML), `chassis_ir_c` (`WMI 0x23[0]`), and `pch_c` (`WMI 0x23[2]`) are never conflated. If PawnIO is absent or blocked, `victus-ctl` enters explicit CPU Degraded Mode (`degraded_cpu_behavior = "safe_floor"` with `2800 RPM` floor + GPU/IR curves, or `"bios_auto"`) and retries PawnIO automatically.
+  - **Configurable BIOS compatibility policy (`bios_policy`):** evaluates `(board_id, thermal_policy == 1, bios_version)` against `verified_bios_versions = ["F.15"]`. Defaults to `"warn_and_verify"` (Event Log warning + strict `rwReturnCode` checks); set `"strict"` to block all WMI writes on unverified BIOS versions until validated with `probe`.
+  - Native **Windows Service** (`New-Service`, `LocalSystem`, `Winmgmt` dependency, `STOP`/`SHUTDOWN`/`PRESHUTDOWN`/`POWEREVENT`, `2 MB` log rotation, `sc failure` auto-restart).
   - Safe exit fan parking (`safe_exit_park_level = 26`) before handing control back to BIOS Auto (covers HP EC's ~120 s manual handover window).
   - **BIOS Update Guard:** compares `Win32_BIOS.SMBIOSBIOSVersion` against `state.json`, warns via Windows Event Log (`Event ID 2001`), and switches to safe BIOS Auto on consecutive WMI errors.
 - **Isolated BIOS Undervolt Recovery (`0x37`):**
@@ -58,8 +61,8 @@ Built for clean Windows 10/11 (including Tiny11) installs **without installing O
    winget install --id namazso.PawnIO -e
    ```
    Ensure your NVIDIA driver is installed (for `nvml.dll`).
-2. Download and extract `victus-ctl-v1.0.0-win64.zip` from [Releases](../../releases).
-3. Open **Administrator PowerShell** in the extracted folder and install as a Windows Service:
+2. Download and extract `victus-ctl-v1.1.0-win64.zip` from [Releases](../../releases).
+3. Open **Administrator PowerShell** in the extracted folder (or in `scripts\` of a git clone after `cargo build --release`) and install as a Windows Service:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install-service.ps1
    ```

@@ -1,11 +1,9 @@
 use serde::Serialize;
 use std::ffi::c_void;
 use std::fmt;
-use windows::core::{BSTR, HSTRING, IUnknown, Interface, PCWSTR, VARIANT};
+use windows::core::{IUnknown, Interface, BSTR, HSTRING, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize,
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
@@ -19,8 +17,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::{VT_ARRAY, VT_UI1};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_E_TYPE_MISMATCH,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
-    WBEM_INFINITE,
+    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
 };
 
 const RPC_C_AUTHN_WINNT: u32 = 10;
@@ -58,6 +55,12 @@ pub const OP_OC_SET: u32 = 0x37;
 pub const MODE_V1_DEFAULT: u8 = 0x30;
 pub const MODE_V1_PERFORMANCE: u8 = 0x31;
 pub const MODE_V1_COOL: u8 = 0x50;
+
+// Verified absolute hardware fan limits from 8C99 0x2F table (42 entries: 0, 18/21..=58/61).
+// Enforced independently of user configuration in both config.rs and wmi_bios.rs.
+pub const HW_MIN_ACTIVE_LEVEL: u8 = 18;
+pub const HW_MAX_FAN1_LEVEL: u8 = 58;
+pub const HW_MAX_FAN2_LEVEL: u8 = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ThermalModeV1 {
@@ -184,15 +187,28 @@ pub struct VoltageOffsetDecoded {
     pub max_possible_mv: u16,
 }
 
-pub fn validate_fan_level(label: &str, level: u8, max_level: u8) -> Result<(), WmiError> {
-    if (1..=17).contains(&level) {
+pub fn validate_fan_level(
+    label: &str,
+    level: u8,
+    configured_max: u8,
+    hw_max: u8,
+) -> Result<(), WmiError> {
+    if (1..HW_MIN_ACTIVE_LEVEL).contains(&level) {
         return Err(WmiError(format!(
-            "{label}={level} geçersiz: 1..=17 (100..=1700 RPM) yasak (yalnızca 0 veya 18..={max_level})"
+            "{label}={level} geçersiz: 1..={} (100..={} RPM) yasak (yalnızca 0 veya {HW_MIN_ACTIVE_LEVEL}..={})",
+            HW_MIN_ACTIVE_LEVEL - 1,
+            (HW_MIN_ACTIVE_LEVEL as u32 - 1) * 100,
+            configured_max.min(hw_max)
         )));
     }
-    if level > max_level {
+    if level > hw_max {
         return Err(WmiError(format!(
-            "{label}={level} üst sınırı ({max_level}) aşıyor"
+            "{label}={level} mutlak donanım üst sınırını ({hw_max}) aşıyor"
+        )));
+    }
+    if level > configured_max {
+        return Err(WmiError(format!(
+            "{label}={level} yapılandırılmış üst sınırı ({configured_max}) aşıyor"
         )));
     }
     Ok(())
@@ -326,6 +342,24 @@ impl Drop for ComGuard {
     }
 }
 
+/// Mockable HP BIOS transport used by `daemon`, `watchdog`, and `sensors`.
+/// Intentionally EXCLUDES `0x37` (`set_bios_voltage_offset`) so undervolt writes
+/// remain compile-time isolated from background daemon/watchdog/service code.
+pub trait BiosTransport {
+    fn hpq_available(&self) -> bool;
+    fn hpq_status_note(&self) -> Option<&str>;
+    fn get_sensor_temp(&self, index: u8) -> Result<BiosReply, WmiError>;
+    fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError>;
+    fn restore_bios_auto_with_park(
+        &self,
+        mode: ThermalModeV1,
+        park_fan1: u8,
+        park_fan2: u8,
+        max_fan1: u8,
+        max_fan2: u8,
+    ) -> Result<([u8; 4], BiosReply), WmiError>;
+}
+
 pub struct WmiClient {
     data_in_cls: Option<IWbemClassObject>,
     intm_cls: Option<IWbemClassObject>,
@@ -376,7 +410,10 @@ impl WmiClient {
     }
 
     pub fn read_system_info(&self) -> SystemInfo {
-        let bb = query_first_object(&self.cimv2, "SELECT Manufacturer, Product, Version FROM Win32_BaseBoard");
+        let bb = query_first_object(
+            &self.cimv2,
+            "SELECT Manufacturer, Product, Version FROM Win32_BaseBoard",
+        );
         let bios = query_first_object(
             &self.cimv2,
             "SELECT Manufacturer, SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS",
@@ -479,16 +516,13 @@ impl WmiClient {
             .root_wmi
             .as_ref()
             .ok_or_else(|| WmiError("ROOT\\WMI bağlantısı yok".into()))?;
-        let inst_path = self
-            .hpq_instance_path
-            .as_deref()
-            .ok_or_else(|| {
-                WmiError(
-                    self.hpq_init_error
-                        .clone()
-                        .unwrap_or_else(|| "hpqBIntM örneği bulunamadı".into()),
-                )
-            })?;
+        let inst_path = self.hpq_instance_path.as_deref().ok_or_else(|| {
+            WmiError(
+                self.hpq_init_error
+                    .clone()
+                    .unwrap_or_else(|| "hpqBIntM örneği bulunamadı".into()),
+            )
+        })?;
 
         let method_name = match out_size {
             0 => "hpqBIOSInt0",
@@ -546,12 +580,7 @@ impl WmiClient {
 
             let var_in = make_unknown_variant(&data_in)?;
             in_params
-                .Put(
-                    PCWSTR(HSTRING::from("InData").as_ptr()),
-                    0,
-                    &var_in,
-                    0,
-                )
+                .Put(PCWSTR(HSTRING::from("InData").as_ptr()), 0, &var_in, 0)
                 .map_err(|e| WmiError(format!("Put(InData): {e}")))?;
 
             let mut out_params: Option<IWbemClassObject> = None;
@@ -566,7 +595,8 @@ impl WmiClient {
             )
             .map_err(|e| WmiError(format!("ExecMethod({method_name}): {e}")))?;
 
-            let out_params = out_params.ok_or_else(|| WmiError("ExecMethod OutParams null".into()))?;
+            let out_params =
+                out_params.ok_or_else(|| WmiError("ExecMethod OutParams null".into()))?;
             let mut out_var = VARIANT::default();
             out_params
                 .Get(
@@ -844,11 +874,8 @@ impl WmiClient {
     pub fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError> {
         let mut rep = self.invoke_bios_write(CMD_DEFAULT, OP_MAX_FAN_SET, &[u8::from(enabled)])?;
         if rep.return_code == 5 {
-            rep = self.invoke_bios_write(
-                CMD_DEFAULT,
-                OP_MAX_FAN_SET,
-                &[u8::from(enabled), 0, 0, 0],
-            )?;
+            rep =
+                self.invoke_bios_write(CMD_DEFAULT, OP_MAX_FAN_SET, &[u8::from(enabled), 0, 0, 0])?;
         }
         if rep.return_code != 0 {
             return Err(WmiError(format!(
@@ -866,8 +893,8 @@ impl WmiClient {
         max_fan1: u8,
         max_fan2: u8,
     ) -> Result<BiosReply, WmiError> {
-        validate_fan_level("fan1", fan1, max_fan1)?;
-        validate_fan_level("fan2", fan2, max_fan2)?;
+        validate_fan_level("fan1", fan1, max_fan1, HW_MAX_FAN1_LEVEL)?;
+        validate_fan_level("fan2", fan2, max_fan2, HW_MAX_FAN2_LEVEL)?;
         let mut buf = [0u8; 128];
         buf[0] = fan1;
         buf[1] = fan2;
@@ -897,7 +924,10 @@ impl WmiClient {
     /// Isolated BIOS undervolt write (`0x20008 / 0x37`).
     /// ONLY callable from explicit `victus-ctl undervolt --confirm-bios-write`.
     /// NEVER call from daemon or service loops.
-    pub fn set_bios_voltage_offset(&self, offset_mv: i16) -> Result<([u8; 128], BiosReply), WmiError> {
+    pub fn set_bios_voltage_offset(
+        &self,
+        offset_mv: i16,
+    ) -> Result<([u8; 128], BiosReply), WmiError> {
         let payload = build_undervolt_payload(offset_mv)?;
         let cap = self.get_bios_oc_monitor(0)?;
         if cap.return_code != 0 {
@@ -927,6 +957,35 @@ impl WmiClient {
             )));
         }
         Ok((payload, rep))
+    }
+}
+
+impl BiosTransport for WmiClient {
+    fn hpq_available(&self) -> bool {
+        WmiClient::hpq_available(self)
+    }
+
+    fn hpq_status_note(&self) -> Option<&str> {
+        WmiClient::hpq_status_note(self)
+    }
+
+    fn get_sensor_temp(&self, index: u8) -> Result<BiosReply, WmiError> {
+        WmiClient::get_sensor_temp(self, index)
+    }
+
+    fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError> {
+        WmiClient::set_max_fan(self, enabled)
+    }
+
+    fn restore_bios_auto_with_park(
+        &self,
+        mode: ThermalModeV1,
+        park_fan1: u8,
+        park_fan2: u8,
+        max_fan1: u8,
+        max_fan2: u8,
+    ) -> Result<([u8; 4], BiosReply), WmiError> {
+        WmiClient::restore_bios_auto_with_park(self, mode, park_fan1, park_fan2, max_fan1, max_fan2)
     }
 }
 
@@ -1082,14 +1141,8 @@ unsafe fn make_unknown_variant(obj: &IWbemClassObject) -> Result<VARIANT, WmiErr
 fn get_string_prop(obj: &IWbemClassObject, name: &str) -> Option<String> {
     unsafe {
         let mut v = VARIANT::default();
-        obj.Get(
-            PCWSTR(HSTRING::from(name).as_ptr()),
-            0,
-            &mut v,
-            None,
-            None,
-        )
-        .ok()?;
+        obj.Get(PCWSTR(HSTRING::from(name).as_ptr()), 0, &mut v, None, None)
+            .ok()?;
         BSTR::try_from(&v).ok().map(|b| b.to_string())
     }
 }
@@ -1097,14 +1150,8 @@ fn get_string_prop(obj: &IWbemClassObject, name: &str) -> Option<String> {
 fn get_u32_prop(obj: &IWbemClassObject, name: &str) -> Option<u32> {
     unsafe {
         let mut v = VARIANT::default();
-        obj.Get(
-            PCWSTR(HSTRING::from(name).as_ptr()),
-            0,
-            &mut v,
-            None,
-            None,
-        )
-        .ok()?;
+        obj.Get(PCWSTR(HSTRING::from(name).as_ptr()), 0, &mut v, None, None)
+            .ok()?;
         u32::try_from(&v)
             .ok()
             .or_else(|| i32::try_from(&v).ok().map(|x| x as u32))
@@ -1114,19 +1161,15 @@ fn get_u32_prop(obj: &IWbemClassObject, name: &str) -> Option<u32> {
 fn get_bytes_prop(obj: &IWbemClassObject, name: &str) -> Option<Vec<u8>> {
     unsafe {
         let mut v = VARIANT::default();
-        obj.Get(
-            PCWSTR(HSTRING::from(name).as_ptr()),
-            0,
-            &mut v,
-            None,
-            None,
-        )
-        .ok()?;
+        obj.Get(PCWSTR(HSTRING::from(name).as_ptr()), 0, &mut v, None, None)
+            .ok()?;
         let raw = &*(v.as_raw() as *const _ as *const RawVariantLayout);
         if raw.vt != (VT_ARRAY | VT_UI1).0 || raw.data_ptr.is_null() {
             return None;
         }
-        let sa = raw.data_ptr.cast::<windows::Win32::System::Com::SAFEARRAY>();
+        let sa = raw
+            .data_ptr
+            .cast::<windows::Win32::System::Com::SAFEARRAY>();
         let lb = SafeArrayGetLBound(sa, 1).ok()?;
         let ub = SafeArrayGetUBound(sa, 1).ok()?;
         let mut bytes = Vec::with_capacity((ub - lb + 1).max(0) as usize);
@@ -1145,27 +1188,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_fan_level_blocks_1_to_17_and_overflow() {
-        assert!(validate_fan_level("fan1", 0, 58).is_ok());
+    fn validate_fan_level_blocks_1_to_17_and_hw_overflow() {
+        assert!(validate_fan_level("fan1", 0, 58, HW_MAX_FAN1_LEVEL).is_ok());
         for lvl in 1u8..=17u8 {
             assert!(
-                validate_fan_level("fan1", lvl, 58).is_err(),
+                validate_fan_level("fan1", lvl, 58, HW_MAX_FAN1_LEVEL).is_err(),
                 "level {lvl} must be rejected"
             );
         }
-        assert!(validate_fan_level("fan1", 18, 58).is_ok());
-        assert!(validate_fan_level("fan1", 58, 58).is_ok());
-        assert!(validate_fan_level("fan1", 59, 58).is_err());
-        assert!(validate_fan_level("fan2", 61, 61).is_ok());
-        assert!(validate_fan_level("fan2", 62, 61).is_err());
+        assert!(validate_fan_level("fan1", 18, 58, HW_MAX_FAN1_LEVEL).is_ok());
+        assert!(validate_fan_level("fan1", 58, 58, HW_MAX_FAN1_LEVEL).is_ok());
+        assert!(validate_fan_level("fan1", 59, 58, HW_MAX_FAN1_LEVEL).is_err());
+        // Even if caller passes a higher configured_max (e.g. 99), absolute HW limit MUST block!
+        assert!(validate_fan_level("fan1", 59, 99, HW_MAX_FAN1_LEVEL).is_err());
+        assert!(validate_fan_level("fan2", 61, 61, HW_MAX_FAN2_LEVEL).is_ok());
+        assert!(validate_fan_level("fan2", 62, 61, HW_MAX_FAN2_LEVEL).is_err());
+        assert!(validate_fan_level("fan2", 62, 99, HW_MAX_FAN2_LEVEL).is_err());
     }
 
     #[test]
     fn thermal_mode_v1_uses_only_v1_bytes() {
-        assert_eq!(ThermalModeV1::from_name("default").unwrap().as_v1_byte(), 0x30);
-        assert_eq!(ThermalModeV1::from_name("balanced").unwrap().as_v1_byte(), 0x30);
         assert_eq!(
-            ThermalModeV1::from_name("performance").unwrap().as_v1_byte(),
+            ThermalModeV1::from_name("default").unwrap().as_v1_byte(),
+            0x30
+        );
+        assert_eq!(
+            ThermalModeV1::from_name("balanced").unwrap().as_v1_byte(),
+            0x30
+        );
+        assert_eq!(
+            ThermalModeV1::from_name("performance")
+                .unwrap()
+                .as_v1_byte(),
             0x31
         );
         assert_eq!(ThermalModeV1::from_name("cool").unwrap().as_v1_byte(), 0x50);

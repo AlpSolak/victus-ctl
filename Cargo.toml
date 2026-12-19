@@ -1,6 +1,6 @@
 [package]
 name = "victus-ctl"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 description = "Headless, lightweight OMEN Gaming Hub replacement for HP Victus 16-r1049nt (8C99)"
 

@@ -33,6 +33,14 @@ if ($null -ne $svc) {
     if ($LASTEXITCODE -ne 0) {
         throw "sc.exe delete basarisiz (exit=$LASTEXITCODE)"
     }
+    $deleteDeadline = (Get-Date).AddSeconds(10)
+    while ($null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+        if ((Get-Date) -ge $deleteDeadline) {
+            Write-Warning "'$ServiceName' silinmek uzere isaretlendi ancak SCM henuz kaldirmadi (yeniden kurulum oncesi birkac saniye bekleyin)."
+            break
+        }
+        Start-Sleep -Milliseconds 300
+    }
     Write-Host "[OK] '$ServiceName' hizmeti kaldirildi." -ForegroundColor Green
 } else {
     Write-Host "'$ServiceName' hizmeti zaten kurulu degil." -ForegroundColor Yellow
