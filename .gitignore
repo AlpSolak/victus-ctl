@@ -1,0 +1,30 @@
+# Build artifacts & local packaging
+/target/
+/dist/
+/.tools/
+
+# Local logs, runtime state & machine-specific notes
+/logs/
+state.json
+state.json.tmp
+*.log
+*.log.prev
+*.tmp
+*.bak
+
+# Proprietary HP binaries/decompiles & local reverse-engineering captures (NEVER commit)
+/decompiled/
+/refs/
+
+# Local workspace-only planning/handoff files (clean public copies live in /docs/)
+/PLAN.md
+/HANDOFF.md
+/PROTOCOL_8C99.md
+/DECISION.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
