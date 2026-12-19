@@ -56,7 +56,7 @@ All opcodes, payload layouts, and hardware measurements below were cross-verifie
 | Function | Opcode | In Size | Out Size | Verified Payload / Behavior |
 |---|---|---|---|---|
 | Keep-Alive / Fan Count | `0x10` | `4` | `4` | `[0,0,0,0]` — `victus-ctl` sends every `25 s` alongside `0x2E` refresh |
-| Set Thermal Mode (Policy V1) | `0x1A` | `4` | `4` | `[0xFF, mode, fanControlByBios, 0x00]`; `0x30` Default, `0x31` Performance, `0x50` Cool (`0x01` is **not** used on Policy V1!). **Note:** `0x1A` resets `0x29` concurrent TDP to `35 W`, so always apply **`0x1A → 0x22 → 0x29`**. |
+| Set Thermal Mode (Policy V1) | `0x1A` | `4` | `4` | `[0xFF, mode, fanControlByBios, 0x00]`; `0x30` Default, `0x31` Performance, `0x50` Cool (`0x01` is **not** used on Policy V1!). **Note:** `0x1A` resets `0x29` concurrent TDP to `35 W` and needs settle time before `0x29` takes effect (OGH waits `~930–2070 ms`). `victus-ctl v1.1.1+` applies **`0x1A` → `500 ms` → `0x22` → `50 ms` → `0x29` → `300 ms` → `0x2A` verify** (up to 3 retries + periodic `120 s` drift self-healing). |
 | Get GPU Power | `0x21` | `4` | `4` | `[cTGP, PPAB, dState, gpsTempC]` (live: `[01, 01, 01, 57]` = `87°C`) |
 | Set GPU Power | `0x22` | `4` | `4` | `[01, 01, 01, 87]` (AC max), `[01, 00, 01, 87]` (DC or IR `>= 55°C` overheat) |
 | Read Thermal Sensor | `0x23` | `4` | `4` | `[idx,0,0,0]` → `data[0]` °C (`0`=IR, `1`=Ambient, `2`=PCH, `3`=VR, `4`=NbAmbient) |

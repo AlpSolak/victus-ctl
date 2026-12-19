@@ -14,7 +14,7 @@ Built for clean Windows 10/11 (including Tiny11) installs **without installing O
 
 - **Single tiny binary (`~1.3 MB`)** — zero GUI, zero Electron/WebView, zero unsigned EC/MSR/WinRing0 drivers.
 - **Exact OGH Performance Profile (Thermal Policy `V1`):**
-  - AC mode: `0x1A` Performance (`0x31`) → `0x22` GPU Power (`cTGP=1, PPAB=1, D1, GPS=87°C`) → `0x29` Smart Performance Gain (`+15 W` = `50 W` concurrent TDP).
+  - AC mode: `0x1A` Performance (`0x31`) → settle `500 ms` → `0x22` GPU Power (`cTGP=1, PPAB=1, D1, GPS=87°C`) → settle `50 ms` → `0x29` Smart Performance Gain (`+15 W` = `50 W` concurrent TDP) with `0x2A` verify-and-retry (`3×`) and periodic `120 s` drift self-healing (`v1.1.1`).
   - Battery (DC) mode: automatically switches to `Default (0x30)` + `PPAB=0` + `0 W` gain (`35 W` requested; firmware may clamp to `30 W` on DC).
   - **Maximum Battery Drain (`40%`):** pure software floor (`60%` battery threshold, `63%` release hysteresis) matching OGH's `AdaptivePowerControlV1` behavior.
   - **Chassis IR Overheat Protection:** step-threshold fan response (`>= 55°C → 3900 RPM`, release `<= 53°C`) paired with temporary PPAB disable (`0x22 [1,0,1,87]`).
@@ -61,7 +61,7 @@ Built for clean Windows 10/11 (including Tiny11) installs **without installing O
    winget install --id namazso.PawnIO -e
    ```
    Ensure your NVIDIA driver is installed (for `nvml.dll`).
-2. Download and extract `victus-ctl-v1.1.0-win64.zip` from [Releases](../../releases).
+2. Download and extract `victus-ctl-v1.1.1-win64.zip` from [Releases](../../releases).
 3. Open **Administrator PowerShell** in the extracted folder (or in `scripts\` of a git clone after `cargo build --release`) and install as a Windows Service:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install-service.ps1

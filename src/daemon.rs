@@ -9,7 +9,8 @@ use crate::watchdog::{
     spawn_watchdog_with_transport, WatchdogConfig, WatchdogShared, WatchdogSnapshot,
 };
 use crate::wmi_bios::{
-    decode_voltage_offset, hex_bytes, is_process_elevated, ThermalModeV1, WmiClient,
+    decode_voltage_offset, hex_bytes, is_process_elevated, BiosReply, PowerDataDecoded,
+    ThermalModeV1, WmiClient, WmiError,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -35,6 +36,16 @@ const BATTERY_RELEASE_MARGIN_PCT: u8 = 3;
 const IR_PPAB_TRIGGER_C: f64 = 55.0;
 const WALL_CLOCK_WAKE_JUMP_S: i64 = 15;
 const SLEEP_SLICE_MS: u64 = 250;
+
+// HP 8C99 firmware settle timings (cross-verified with OGH HPOMENBG logs: ~930-2070 ms after 0x1A).
+const POST_MODE_SETTLE_MS: u64 = 500;
+const POST_GPU_POWER_SETTLE_MS: u64 = 50;
+const TDP_VERIFY_WAIT_MS: u64 = 300;
+const TDP_RETRY_BACKOFF_MS: u64 = 500;
+const TDP_MAX_APPLY_ATTEMPTS: u32 = 3;
+const TDP_DRIFT_CHECK_INTERVAL_S: u64 = 120;
+const TDP_MISMATCH_RETRY_INTERVAL_S: u64 = 10;
+const TDP_MAX_POST_APPLY_FAST_RETRIES: u32 = 3;
 
 pub struct DaemonOptions {
     pub config_path: PathBuf,
@@ -197,56 +208,285 @@ pub fn is_tdp_readback_ok(on_ac: bool, target_w: u8, observed: Option<u8>) -> bo
     }
 }
 
-/// Applies the full verified HP V1 power profile in strict Phase 2 order:
-/// `0x1A` (mode) -> `0x22` (GPU power) -> `0x29` (concurrent TDP / Smart Performance Gain).
-fn apply_power_profile(
-    wmi: &WmiClient,
-    wmi_lock: &Mutex<()>,
+/// Minimal mockable power-profile transport (excludes `0x37` undervolt).
+trait PowerTransport {
+    fn set_thermal_mode_v1(
+        &self,
+        mode: ThermalModeV1,
+        fan_control_by_bios: bool,
+    ) -> Result<([u8; 4], BiosReply), WmiError>;
+    fn set_gpu_power(
+        &self,
+        ctgp: bool,
+        ppab: bool,
+        d_state: u8,
+        gps_temp_c: u8,
+    ) -> Result<([u8; 4], BiosReply), WmiError>;
+    fn set_smart_performance_gain(
+        &self,
+        gain_w: u8,
+    ) -> Result<(u8, u8, [u8; 4], BiosReply), WmiError>;
+    fn get_power_data_decoded(&self) -> Result<PowerDataDecoded, WmiError>;
+}
+
+impl PowerTransport for WmiClient {
+    fn set_thermal_mode_v1(
+        &self,
+        mode: ThermalModeV1,
+        fan_control_by_bios: bool,
+    ) -> Result<([u8; 4], BiosReply), WmiError> {
+        WmiClient::set_thermal_mode_v1(self, mode, fan_control_by_bios)
+    }
+
+    fn set_gpu_power(
+        &self,
+        ctgp: bool,
+        ppab: bool,
+        d_state: u8,
+        gps_temp_c: u8,
+    ) -> Result<([u8; 4], BiosReply), WmiError> {
+        WmiClient::set_gpu_power(self, ctgp, ppab, d_state, gps_temp_c)
+    }
+
+    fn set_smart_performance_gain(
+        &self,
+        gain_w: u8,
+    ) -> Result<(u8, u8, [u8; 4], BiosReply), WmiError> {
+        WmiClient::set_smart_performance_gain(self, gain_w)
+    }
+
+    fn get_power_data_decoded(&self) -> Result<PowerDataDecoded, WmiError> {
+        WmiClient::get_power_data_decoded(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PowerApplyTiming {
+    post_mode_settle: Duration,
+    post_gpu_settle: Duration,
+    verify_wait: Duration,
+    retry_backoff: Duration,
+}
+
+impl PowerApplyTiming {
+    fn production() -> Self {
+        Self {
+            post_mode_settle: Duration::from_millis(POST_MODE_SETTLE_MS),
+            post_gpu_settle: Duration::from_millis(POST_GPU_POWER_SETTLE_MS),
+            verify_wait: Duration::from_millis(TDP_VERIFY_WAIT_MS),
+            retry_backoff: Duration::from_millis(TDP_RETRY_BACKOFF_MS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PowerProfileRequest {
     on_ac: bool,
     gain_w: u8,
     ppab: bool,
     fan_control_by_bios: bool,
-) -> Result<(u8, u8), String> {
-    let _guard = wmi_lock
-        .lock()
-        .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PowerApplyOutcome {
+    base_w: u8,
+    target_w: u8,
+    verified_w: Option<u8>,
+    matched: bool,
+    attempts: u32,
+}
+
+/// Applies the full verified HP V1 power profile in strict order with firmware settle delays:
+/// `0x1A` -> settle (500 ms) -> `0x22` -> settle (50 ms) -> `0x29` -> verify `0x2A` (up to 3x).
+/// Never holds `wmi_lock` across sleep intervals so the watchdog stays responsive.
+fn apply_power_profile_with_transport<T: PowerTransport>(
+    wmi: &T,
+    wmi_lock: &Mutex<()>,
+    running: &AtomicBool,
+    req: PowerProfileRequest,
+    timing: PowerApplyTiming,
+) -> Result<PowerApplyOutcome, String> {
+    let PowerProfileRequest {
+        on_ac,
+        gain_w,
+        ppab,
+        fan_control_by_bios,
+    } = req;
     let (mode, effective_gain, effective_ppab) = if on_ac {
         (ThermalModeV1::Performance, gain_w, ppab)
     } else {
         (ThermalModeV1::Default, 0, false)
     };
 
-    let (mode_payload, _) = wmi
-        .set_thermal_mode_v1(mode, fan_control_by_bios)
-        .map_err(|e| format!("0x1A hata: {e}"))?;
-    let (gpu_payload, _) = wmi
-        .set_gpu_power(true, effective_ppab, 1, 87)
-        .map_err(|e| format!("0x22 hata: {e}"))?;
-    let (base, target, tdp_payload, _) = wmi
-        .set_smart_performance_gain(effective_gain)
-        .map_err(|e| format!("0x29 hata: {e}"))?;
+    let mode_payload = {
+        let _guard = wmi_lock
+            .lock()
+            .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+        let (p, _) = wmi
+            .set_thermal_mode_v1(mode, fan_control_by_bios)
+            .map_err(|e| format!("0x1A hata: {e}"))?;
+        p
+    };
+    interruptible_sleep(running, timing.post_mode_settle);
+    if !running.load(Ordering::SeqCst) {
+        return Err("Kapanış sinyali alındı".into());
+    }
 
-    thread::sleep(Duration::from_millis(150));
-    let verify = wmi
-        .get_power_data_decoded()
-        .ok()
-        .and_then(|d| d.concurrent_tdp_w);
-    if !is_tdp_readback_ok(on_ac, target, verify) {
+    let gpu_payload = {
+        let _guard = wmi_lock
+            .lock()
+            .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+        let (p, _) = wmi
+            .set_gpu_power(true, effective_ppab, 1, 87)
+            .map_err(|e| format!("0x22 hata: {e}"))?;
+        p
+    };
+    interruptible_sleep(running, timing.post_gpu_settle);
+
+    let mut last_base = 0u8;
+    let mut last_target = 0u8;
+    let mut last_tdp_payload = [0u8; 4];
+    let mut last_verify: Option<u8> = None;
+    let mut matched = false;
+    let mut attempts = 0u32;
+
+    for attempt in 1..=TDP_MAX_APPLY_ATTEMPTS {
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        attempts = attempt;
+
+        if attempt == TDP_MAX_APPLY_ATTEMPTS {
+            // Final retry: re-assert 0x22 as well in case the EC reset GPU power state after 0x1A.
+            {
+                let _guard = wmi_lock
+                    .lock()
+                    .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+                wmi.set_gpu_power(true, effective_ppab, 1, 87)
+                    .map_err(|e| format!("0x22 tekrar hata: {e}"))?;
+            }
+            interruptible_sleep(running, timing.post_gpu_settle);
+        }
+
+        let (base, target, tdp_payload) = {
+            let _guard = wmi_lock
+                .lock()
+                .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+            let (b, t, p, _) = wmi
+                .set_smart_performance_gain(effective_gain)
+                .map_err(|e| format!("0x29 hata: {e}"))?;
+            (b, t, p)
+        };
+        last_base = base;
+        last_target = target;
+        last_tdp_payload = tdp_payload;
+
+        interruptible_sleep(running, timing.verify_wait);
+
+        let verify = {
+            let _guard = wmi_lock
+                .lock()
+                .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+            wmi.get_power_data_decoded()
+                .ok()
+                .and_then(|d| d.concurrent_tdp_w)
+        };
+        last_verify = verify;
+
+        if is_tdp_readback_ok(on_ac, target, verify) {
+            matched = true;
+            break;
+        }
+
+        if attempt < TDP_MAX_APPLY_ATTEMPTS {
+            tracing::info!(
+                "0x2A geri okuma henüz oturmadı ({}): beklenen={target}W, okunan={verify:?}W; 0x29 yeniden deneniyor ({attempt}/{TDP_MAX_APPLY_ATTEMPTS})",
+                if on_ac { "AC" } else { "DC" }
+            );
+            interruptible_sleep(running, timing.retry_backoff);
+        }
+    }
+
+    if !matched {
         tracing::warn!(
-            "0x2A geri okuma beklenenden farklı ({}): beklenen={target}W, okunan={verify:?}W",
+            "0x2A geri okuma beklenenden farklı ({}, {attempts} deneme sonrası): beklenen={last_target}W, okunan={last_verify:?}W",
             if on_ac { "AC" } else { "DC" }
         );
     }
 
     tracing::info!(
-        "Güç profili uygulandı ({}, bios_auto={fan_control_by_bios}): 0x1A=[{}] -> 0x22=[{}] -> 0x29=[{}] ({base}W+{effective_gain}W={target}W, verify={verify:?}W)",
+        "Güç profili uygulandı ({}, bios_auto={fan_control_by_bios}): 0x1A=[{}] -> 0x22=[{}] -> 0x29=[{}] ({last_base}W+{effective_gain}W={last_target}W, verify={last_verify:?}W, attempts={attempts})",
         if on_ac { "AC/Perf" } else { "DC/Default" },
         hex_bytes(&mode_payload, 4),
         hex_bytes(&gpu_payload, 4),
-        hex_bytes(&tdp_payload, 4)
+        hex_bytes(&last_tdp_payload, 4)
     );
-    Ok((base, target))
+
+    Ok(PowerApplyOutcome {
+        base_w: last_base,
+        target_w: last_target,
+        verified_w: last_verify,
+        matched,
+        attempts,
+    })
+}
+
+/// Checks live `0x2A` concurrent TDP and re-applies `0x29` if firmware drifted (e.g. back to 35 W).
+/// Returns `(observed_after, matched, healed)`.
+fn check_and_heal_tdp_drift<T: PowerTransport>(
+    wmi: &T,
+    wmi_lock: &Mutex<()>,
+    running: &AtomicBool,
+    on_ac: bool,
+    effective_gain_w: u8,
+    expected_tdp_w: u8,
+    verify_wait: Duration,
+) -> Result<(Option<u8>, bool, bool), String> {
+    let observed = {
+        let _guard = wmi_lock
+            .lock()
+            .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+        wmi.get_power_data_decoded()
+            .ok()
+            .and_then(|d| d.concurrent_tdp_w)
+    };
+
+    if is_tdp_readback_ok(on_ac, expected_tdp_w, observed) {
+        return Ok((observed, true, false));
+    }
+
+    tracing::warn!(
+        "0x2A concurrent TDP sapması algılandı (beklenen={expected_tdp_w}W, okunan={observed:?}W); 0x29 ({effective_gain_w}W gain) yeniden uygulanıyor"
+    );
+
+    let target = {
+        let _guard = wmi_lock
+            .lock()
+            .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+        let (_, t, _, _) = wmi
+            .set_smart_performance_gain(effective_gain_w)
+            .map_err(|e| format!("0x29 drift düzeltme hata: {e}"))?;
+        t
+    };
+    interruptible_sleep(running, verify_wait);
+
+    let after = {
+        let _guard = wmi_lock
+            .lock()
+            .map_err(|_| "WMI kilidi zehirlendi".to_string())?;
+        wmi.get_power_data_decoded()
+            .ok()
+            .and_then(|d| d.concurrent_tdp_w)
+    };
+    let matched = is_tdp_readback_ok(on_ac, target, after);
+    if matched {
+        tracing::info!(
+            "0x2A concurrent TDP düzeltildi: {observed:?}W -> {after:?}W (hedef={target}W)"
+        );
+    } else {
+        tracing::warn!("0x2A concurrent TDP hâlâ farklı: beklenen={target}W, okunan={after:?}W");
+    }
+    Ok((after, matched, matched))
 }
 
 fn compute_safe_park_levels(cfg: &AppConfig, last_written: Option<(u8, u8)>) -> (u8, u8) {
@@ -453,6 +693,12 @@ pub fn run_daemon_with_control(
     let mut peak_gpu: Option<f64> = None;
     let mut peak_ir: Option<f64> = None;
     let mut last_on_ac = true;
+    let power_timing = PowerApplyTiming::production();
+    let mut base_tdp_w: u8 = sd.default_concurrent_tdp;
+    let mut last_verified_tdp_w: Option<u8> = None;
+    let mut tdp_verified_ok = false;
+    let mut tdp_mismatch_retries: u32 = 0;
+    let mut last_tdp_check = Instant::now();
 
     tracing::info!(
         "victus-ctl daemon başladı | board={} | bios={} (policy={:?}) | fan_mode={fan_mode} | dual_fan={:?} (delta<={}) | gain={}W | bat_floor=%{} | watchdog={}°C/{}s (startup_grace={}s) | keepalive={}s | degraded_cpu={:?}/floor={} | duration={}",
@@ -649,19 +895,30 @@ pub fn run_daemon_with_control(
                         if on_ac { "AC" } else { "DC" }
                     );
                 }
-                match apply_power_profile(
+                match apply_power_profile_with_transport(
                     &wmi,
                     &wmi_lock,
-                    on_ac,
-                    target_gain,
-                    target_ppab,
-                    effective_bios_fan_auto,
+                    &running,
+                    PowerProfileRequest {
+                        on_ac,
+                        gain_w: target_gain,
+                        ppab: target_ppab,
+                        fan_control_by_bios: effective_bios_fan_auto,
+                    },
+                    power_timing,
                 ) {
-                    Ok(_) => {
+                    Ok(outcome) => {
                         consecutive_wmi_errors = 0;
                         prev_on_ac = Some(on_ac);
                         battery_drain_active = next_bat_drain;
                         ir_ppab_throttled = next_ir_ppab;
+                        if outcome.base_w > 0 {
+                            base_tdp_w = outcome.base_w;
+                        }
+                        last_verified_tdp_w = outcome.verified_w;
+                        tdp_verified_ok = outcome.matched;
+                        tdp_mismatch_retries = 0;
+                        last_tdp_check = Instant::now();
                         if !state_saved {
                             let st = StateFile {
                                 board_id: sys.product.clone(),
@@ -697,21 +954,46 @@ pub fn run_daemon_with_control(
                     }
                 }
             } else if ir_ppab_changed || bat_drain_changed {
-                let res = wmi_lock
-                    .lock()
-                    .map_err(|_| "WMI kilidi".to_string())
-                    .and_then(|_g| {
-                        if ir_ppab_changed {
-                            wmi.set_gpu_power(true, target_ppab, 1, 87)
-                                .map_err(|e| format!("0x22 hata: {e}"))?;
-                        }
-                        wmi.set_smart_performance_gain(target_gain)
+                let res: Result<(u8, u8, Option<u8>), String> = (|| {
+                    if ir_ppab_changed {
+                        let _g = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string())?;
+                        wmi.set_gpu_power(true, target_ppab, 1, 87)
+                            .map_err(|e| format!("0x22 hata: {e}"))?;
+                        drop(_g);
+                        interruptible_sleep(&running, power_timing.post_gpu_settle);
+                    }
+                    let (b, t) = {
+                        let _g = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string())?;
+                        let (b, t, _, _) = wmi
+                            .set_smart_performance_gain(target_gain)
                             .map_err(|e| format!("0x29 hata: {e}"))?;
-                        Ok(())
-                    });
+                        (b, t)
+                    };
+                    interruptible_sleep(&running, power_timing.verify_wait);
+                    let verify = {
+                        let _g = wmi_lock.lock().map_err(|_| "WMI kilidi".to_string())?;
+                        wmi.get_power_data_decoded()
+                            .ok()
+                            .and_then(|d| d.concurrent_tdp_w)
+                    };
+                    Ok((b, t, verify))
+                })();
                 match res {
-                    Ok(()) => {
+                    Ok((b, t, verify)) => {
                         consecutive_wmi_errors = 0;
+                        if b > 0 {
+                            base_tdp_w = b;
+                        }
+                        last_verified_tdp_w = verify;
+                        tdp_verified_ok = is_tdp_readback_ok(on_ac, t, verify);
+                        tdp_mismatch_retries = 0;
+                        last_tdp_check = Instant::now();
+                        if !tdp_verified_ok {
+                            tracing::warn!(
+                                "0x2A güncelleme sonrası farklı ({}): beklenen={t}W, okunan={verify:?}W",
+                                if on_ac { "AC" } else { "DC" }
+                            );
+                        }
                         if ir_ppab_changed {
                             if next_ir_ppab {
                                 tracing::warn!(
@@ -741,6 +1023,39 @@ pub fn run_daemon_with_control(
                         tracing::error!(
                             "Güç/IR/pil güncelleme hatası ({consecutive_wmi_errors}): {e}"
                         );
+                    }
+                }
+            } else if on_ac && prev_on_ac == Some(true) {
+                let check_interval =
+                    if !tdp_verified_ok && tdp_mismatch_retries < TDP_MAX_POST_APPLY_FAST_RETRIES {
+                        Duration::from_secs(TDP_MISMATCH_RETRY_INTERVAL_S)
+                    } else {
+                        Duration::from_secs(TDP_DRIFT_CHECK_INTERVAL_S)
+                    };
+                if last_tdp_check.elapsed() >= check_interval {
+                    last_tdp_check = Instant::now();
+                    let expected_tdp = base_tdp_w.saturating_add(target_gain);
+                    match check_and_heal_tdp_drift(
+                        &wmi,
+                        &wmi_lock,
+                        &running,
+                        on_ac,
+                        target_gain,
+                        expected_tdp,
+                        power_timing.verify_wait,
+                    ) {
+                        Ok((observed, matched, _healed)) => {
+                            last_verified_tdp_w = observed;
+                            tdp_verified_ok = matched;
+                            if matched {
+                                tdp_mismatch_retries = 0;
+                            } else {
+                                tdp_mismatch_retries = tdp_mismatch_retries.saturating_add(1);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("0x2A drift kontrol hatası: {e}");
+                        }
                     }
                 }
             }
@@ -944,8 +1259,13 @@ pub fn run_daemon_with_control(
             } else {
                 "DC/Def"
             };
+            let gain_s = match (last_verified_tdp_w, tdp_verified_ok) {
+                (Some(v), true) => format!("{effective_gain}W({v}W)"),
+                (Some(v), false) => format!("{effective_gain}W({v}W!)"),
+                (None, _) => format!("{effective_gain}W(?)"),
+            };
             tracing::info!(
-                "[t={:>3}s] {mode_s:<7} | CPU={:>4} EWMA={:>4} GPU={:>4} IR={:>3} | Bat={bat_s:>4} Gain={effective_gain}W PPAB={} | TGT={:>2}/{:>2} ACT={actual_s} ({}) | KA={keepalive_count} ERR={total_wmi_errors}{}",
+                "[t={:>3}s] {mode_s:<7} | CPU={:>4} EWMA={:>4} GPU={:>4} IR={:>3} | Bat={bat_s:>4} Gain={gain_s} PPAB={} | TGT={:>2}/{:>2} ACT={actual_s} ({}) | KA={keepalive_count} ERR={total_wmi_errors}{}",
                 run_started.elapsed().as_secs(),
                 cpu_temp.map(|t| format!("{t:.0}")).unwrap_or_else(|| "-".into()),
                 eval.ewma_cpu_c.map(|t| format!("{t:.1}")).unwrap_or_else(|| "-".into()),
@@ -1025,5 +1345,194 @@ mod tests {
         assert!(is_tdp_readback_ok(false, 35, Some(30)));
         assert!(!is_tdp_readback_ok(false, 35, Some(40)));
         assert!(!is_tdp_readback_ok(false, 35, None));
+    }
+
+    struct MockPowerBios {
+        readbacks: Mutex<std::collections::VecDeque<Option<u8>>>,
+        last_readback: Mutex<Option<u8>>,
+        tdp_writes: Mutex<Vec<u8>>,
+        gpu_writes: Mutex<u32>,
+    }
+
+    impl MockPowerBios {
+        fn new(readbacks: Vec<Option<u8>>) -> Self {
+            Self {
+                readbacks: Mutex::new(readbacks.into()),
+                last_readback: Mutex::new(Some(35)),
+                tdp_writes: Mutex::new(Vec::new()),
+                gpu_writes: Mutex::new(0),
+            }
+        }
+
+        fn ok_reply() -> BiosReply {
+            BiosReply {
+                return_code: 0,
+                return_code_label: "OK".into(),
+                data: vec![],
+            }
+        }
+    }
+
+    impl PowerTransport for MockPowerBios {
+        fn set_thermal_mode_v1(
+            &self,
+            mode: ThermalModeV1,
+            fan_control_by_bios: bool,
+        ) -> Result<([u8; 4], BiosReply), WmiError> {
+            Ok((
+                [0xFF, mode.as_v1_byte(), u8::from(fan_control_by_bios), 0],
+                Self::ok_reply(),
+            ))
+        }
+
+        fn set_gpu_power(
+            &self,
+            ctgp: bool,
+            ppab: bool,
+            d_state: u8,
+            gps_temp_c: u8,
+        ) -> Result<([u8; 4], BiosReply), WmiError> {
+            *self.gpu_writes.lock().unwrap() += 1;
+            Ok((
+                [u8::from(ctgp), u8::from(ppab), d_state, gps_temp_c],
+                Self::ok_reply(),
+            ))
+        }
+
+        fn set_smart_performance_gain(
+            &self,
+            gain_w: u8,
+        ) -> Result<(u8, u8, [u8; 4], BiosReply), WmiError> {
+            let target = 35u8.saturating_add(gain_w);
+            self.tdp_writes.lock().unwrap().push(target);
+            Ok((35, target, [0xFF, 0xFF, 0xFF, target], Self::ok_reply()))
+        }
+
+        fn get_power_data_decoded(&self) -> Result<PowerDataDecoded, WmiError> {
+            let mut q = self.readbacks.lock().unwrap();
+            let val = if let Some(v) = q.pop_front() {
+                *self.last_readback.lock().unwrap() = v;
+                v
+            } else {
+                *self.last_readback.lock().unwrap()
+            };
+            Ok(PowerDataDecoded {
+                return_code: 0,
+                return_code_label: "OK".into(),
+                pl4_w: Some(200),
+                concurrent_tdp_w: val,
+                raw_prefix: vec![0; 16],
+            })
+        }
+    }
+
+    fn fast_power_timing() -> PowerApplyTiming {
+        PowerApplyTiming {
+            post_mode_settle: Duration::from_millis(1),
+            post_gpu_settle: Duration::from_millis(1),
+            verify_wait: Duration::from_millis(1),
+            retry_backoff: Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn apply_power_profile_retries_0x29_after_stale_35w_readback() {
+        let mock = MockPowerBios::new(vec![Some(35), Some(50)]);
+        let lock = Mutex::new(());
+        let running = AtomicBool::new(true);
+
+        let out = apply_power_profile_with_transport(
+            &mock,
+            &lock,
+            &running,
+            PowerProfileRequest {
+                on_ac: true,
+                gain_w: 15,
+                ppab: true,
+                fan_control_by_bios: false,
+            },
+            fast_power_timing(),
+        )
+        .unwrap();
+
+        assert!(out.matched);
+        assert_eq!(out.attempts, 2);
+        assert_eq!(out.verified_w, Some(50));
+        assert_eq!(*mock.tdp_writes.lock().unwrap(), vec![50, 50]);
+    }
+
+    #[test]
+    fn apply_power_profile_reports_mismatch_after_max_retries() {
+        let mock = MockPowerBios::new(vec![Some(35), Some(35), Some(35)]);
+        let lock = Mutex::new(());
+        let running = AtomicBool::new(true);
+
+        let out = apply_power_profile_with_transport(
+            &mock,
+            &lock,
+            &running,
+            PowerProfileRequest {
+                on_ac: true,
+                gain_w: 15,
+                ppab: true,
+                fan_control_by_bios: false,
+            },
+            fast_power_timing(),
+        )
+        .unwrap();
+
+        assert!(!out.matched);
+        assert_eq!(out.attempts, TDP_MAX_APPLY_ATTEMPTS);
+        assert_eq!(out.verified_w, Some(35));
+        assert_eq!(*mock.gpu_writes.lock().unwrap(), 2); // initial + final retry re-assert
+    }
+
+    #[test]
+    fn apply_power_profile_accepts_dc_30w_clamp_on_first_attempt() {
+        let mock = MockPowerBios::new(vec![Some(30)]);
+        let lock = Mutex::new(());
+        let running = AtomicBool::new(true);
+
+        let out = apply_power_profile_with_transport(
+            &mock,
+            &lock,
+            &running,
+            PowerProfileRequest {
+                on_ac: false,
+                gain_w: 15,
+                ppab: true,
+                fan_control_by_bios: false,
+            },
+            fast_power_timing(),
+        )
+        .unwrap();
+
+        assert!(out.matched);
+        assert_eq!(out.attempts, 1);
+        assert_eq!(out.target_w, 35);
+        assert_eq!(out.verified_w, Some(30));
+    }
+
+    #[test]
+    fn tdp_drift_check_heals_35w_back_to_50w() {
+        let mock = MockPowerBios::new(vec![Some(35), Some(50)]);
+        let lock = Mutex::new(());
+        let running = AtomicBool::new(true);
+
+        let (after, matched, healed) = check_and_heal_tdp_drift(
+            &mock,
+            &lock,
+            &running,
+            true,
+            15,
+            50,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+
+        assert_eq!(after, Some(50));
+        assert!(matched);
+        assert!(healed);
+        assert_eq!(*mock.tdp_writes.lock().unwrap(), vec![50]);
     }
 }
