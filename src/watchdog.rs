@@ -11,6 +11,7 @@ const WATCHDOG_RECOVERY_MARGIN_C: f64 = 8.0;
 const WATCHDOG_STALE_HEARTBEAT_S: u64 = 15;
 const WATCHDOG_STALL_MIN_TEMP_C: f64 = 70.0;
 const WATCHDOG_STALL_MIN_CMD_LEVEL: u8 = 25;
+const WATCHDOG_CEILING_TOLERANCE: u8 = 2;
 const SLEEP_SLICE_MS: u64 = 50;
 const LOCK_POLL_MS: u64 = 20;
 
@@ -73,6 +74,7 @@ pub struct WatchdogSnapshot {
     pub ir_c: Option<f64>,
     pub actual_fans: Option<(u8, u8)>,
     pub commanded_fans: Option<(u8, u8)>,
+    pub desired_fans: Option<(u8, u8)>,
     pub sensors_ever_ok: bool,
 }
 
@@ -87,6 +89,7 @@ impl WatchdogSnapshot {
             ir_c: None,
             actual_fans: None,
             commanded_fans: None,
+            desired_fans: None,
             sensors_ever_ok: false,
         }
     }
@@ -183,6 +186,30 @@ impl WatchdogHandle {
     }
 }
 
+fn fans_already_at_ceiling(snap: &WatchdogSnapshot, cfg: &WatchdogConfig) -> bool {
+    let min_c1 = cfg.max_fan1.saturating_sub(WATCHDOG_CEILING_TOLERANCE);
+    let min_c2 = cfg.max_fan2.saturating_sub(WATCHDOG_CEILING_TOLERANCE);
+    match (snap.commanded_fans, snap.actual_fans) {
+        (Some((c1, c2)), Some((a1, a2))) => {
+            c1 >= min_c1 && c2 >= min_c2 && a1 >= min_c1 && a2 >= min_c2
+        }
+        _ => false,
+    }
+}
+
+/// Computes the immediate `0x2E` fan handoff target used atomically after `0x27=0`.
+/// Floored at `(park_fan1, park_fan2)` and capped at `(max_fan1, max_fan2)`.
+pub fn compute_handoff_fans(snap: &WatchdogSnapshot, cfg: &WatchdogConfig) -> (u8, u8) {
+    let (raw1, raw2) = snap
+        .desired_fans
+        .or(snap.commanded_fans)
+        .unwrap_or((cfg.park_fan1, cfg.park_fan2));
+    (
+        raw1.clamp(cfg.park_fan1, cfg.max_fan1),
+        raw2.clamp(cfg.park_fan2, cfg.max_fan2),
+    )
+}
+
 /// Pure decision logic for a single watchdog evaluation tick.
 pub fn evaluate_watchdog_tick(
     snap: &WatchdogSnapshot,
@@ -229,12 +256,10 @@ pub fn evaluate_watchdog_tick(
         *stall_ticks = 0;
     }
     let fan_stalled = *stall_ticks >= 2;
+    let at_ceiling = fans_already_at_ceiling(snap, cfg);
 
-    let reason = if hot_cpu {
-        Some(EmergencyReason::CpuCritical)
-    } else if hot_gpu {
-        Some(EmergencyReason::GpuCritical)
-    } else if heartbeat_stale {
+    // Non-thermal hard emergencies ALWAYS trigger regardless of current fan speed.
+    let reason = if heartbeat_stale {
         Some(EmergencyReason::MainLoopHeartbeatStale)
     } else if startup_no_sensors {
         Some(EmergencyReason::StartupNoSensors)
@@ -242,6 +267,10 @@ pub fn evaluate_watchdog_tick(
         Some(EmergencyReason::SensorsLost)
     } else if fan_stalled {
         Some(EmergencyReason::FanStalled)
+    } else if hot_cpu && !at_ceiling {
+        Some(EmergencyReason::CpuCritical)
+    } else if hot_gpu && !at_ceiling {
+        Some(EmergencyReason::GpuCritical)
     } else {
         None
     };
@@ -485,11 +514,23 @@ where
                 };
                 if let Some(client) = wmi_opt.as_ref() {
                     let recovery_temp = cfg.critical_temp_c - cfg.recovery_margin_c;
-                    tracing::info!(
-                        "Watchdog normalleşti (<= {recovery_temp:.0}°C); Max Fan kapatılıyor (0x27=0)"
-                    );
+                    let (h1, h2) = compute_handoff_fans(&snap, &cfg);
                     match client.set_max_fan(false) {
                         Ok(_) => {
+                            // Atomic handoff under the SAME `wmi_lock`: send 0x10 + 0x2E with
+                            // zero gap so HP 8C99 EC never drops PWM between 0x27=0 and the
+                            // next main-loop tick.
+                            let ka_res = client.send_keepalive();
+                            let fan_res = client.set_fan_levels(h1, h2, cfg.max_fan1, cfg.max_fan2);
+                            if let Err(e) = &ka_res {
+                                tracing::warn!("Watchdog devir 0x10 keep-alive hatası: {e}");
+                            }
+                            if let Err(e) = &fan_res {
+                                tracing::warn!("Watchdog devir 0x2E ({h1}/{h2}) hatası: {e}");
+                            }
+                            tracing::info!(
+                                "Watchdog normalleşti (<= {recovery_temp:.0}°C); 0x27=0 -> 0x10+0x2E {h1}00/{h2}00 RPM"
+                            );
                             emergency_applied = false;
                             emergency_event_logged = false;
                             shared_for_thread.emergency.store(false, Ordering::SeqCst);
@@ -537,9 +578,18 @@ mod tests {
     use crate::wmi_bios::BiosReply;
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MockOp {
+        MaxFan(bool),
+        KeepAlive,
+        SetFans(u8, u8),
+        RestoreAuto,
+    }
+
     #[derive(Default)]
     struct MockState {
         max_fan_calls: Vec<bool>,
+        ops: Vec<MockOp>,
         fail_next_max_fan: bool,
         restore_calls: usize,
     }
@@ -562,6 +612,32 @@ mod tests {
                 data: vec![48, 0, 0, 0],
             })
         }
+        fn send_keepalive(&self) -> Result<BiosReply, WmiError> {
+            self.state.lock().unwrap().ops.push(MockOp::KeepAlive);
+            Ok(BiosReply {
+                return_code: 0,
+                return_code_label: "OK".into(),
+                data: vec![2, 0, 0, 0],
+            })
+        }
+        fn set_fan_levels(
+            &self,
+            fan1: u8,
+            fan2: u8,
+            _max_fan1: u8,
+            _max_fan2: u8,
+        ) -> Result<BiosReply, WmiError> {
+            self.state
+                .lock()
+                .unwrap()
+                .ops
+                .push(MockOp::SetFans(fan1, fan2));
+            Ok(BiosReply {
+                return_code: 0,
+                return_code_label: "OK".into(),
+                data: vec![],
+            })
+        }
         fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError> {
             let mut st = self.state.lock().unwrap();
             if st.fail_next_max_fan {
@@ -569,6 +645,7 @@ mod tests {
                 return Err(WmiError("simulated transient WMI failure".into()));
             }
             st.max_fan_calls.push(enabled);
+            st.ops.push(MockOp::MaxFan(enabled));
             Ok(BiosReply {
                 return_code: 0,
                 return_code_label: "OK".into(),
@@ -583,7 +660,9 @@ mod tests {
             _max_fan1: u8,
             _max_fan2: u8,
         ) -> Result<([u8; 4], BiosReply), WmiError> {
-            self.state.lock().unwrap().restore_calls += 1;
+            let mut st = self.state.lock().unwrap();
+            st.restore_calls += 1;
+            st.ops.push(MockOp::RestoreAuto);
             Ok((
                 [0xFF, mode.as_v1_byte(), 1, 0],
                 BiosReply {
@@ -626,6 +705,7 @@ mod tests {
             ir_c: None,
             actual_fans: None,
             commanded_fans: None,
+            desired_fans: None,
             sensors_ever_ok: false,
         };
         let mut stall = 0;
@@ -722,6 +802,7 @@ mod tests {
         let cfg = fast_cfg();
         let mock_state = Arc::new(Mutex::new(MockState {
             max_fan_calls: vec![],
+            ops: vec![],
             fail_next_max_fan: true,
             restore_calls: 0,
         }));
@@ -772,6 +853,7 @@ mod tests {
             ir_c: Some(48.0),
             actual_fans: Some((28, 31)),
             commanded_fans: Some((28, 31)),
+            desired_fans: None,
             sensors_ever_ok: false,
         };
         let (r1, recover) = evaluate_watchdog_tick(&cool_gpu_only, &cfg, t1, &mut stall);
@@ -809,5 +891,111 @@ mod tests {
         thread::sleep(Duration::from_millis(120));
         assert!(!handle.is_healthy(Duration::from_secs(1)));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn thermal_watchdog_skips_redundant_max_fan_when_already_at_ceiling() {
+        let cfg = fast_cfg();
+        let now = Instant::now();
+        let mut stall = 0;
+
+        let at_ceiling = WatchdogSnapshot {
+            started_at: now,
+            last_heartbeat: now,
+            cpu_package_c: Some(96.0),
+            gpu_c: Some(72.0),
+            ir_c: Some(53.0),
+            actual_fans: Some((57, 61)),
+            commanded_fans: Some((58, 61)),
+            desired_fans: Some((58, 61)),
+            sensors_ever_ok: true,
+        };
+        assert_eq!(
+            evaluate_watchdog_tick(&at_ceiling, &cfg, now, &mut stall).0,
+            None,
+            "should NOT toggle 0x27=1 when already running at hardware ceiling"
+        );
+
+        let mut dropped_actual = at_ceiling.clone();
+        dropped_actual.actual_fans = Some((50, 53));
+        assert_eq!(
+            evaluate_watchdog_tick(&dropped_actual, &cfg, now, &mut stall).0,
+            Some(EmergencyReason::CpuCritical),
+            "must trigger 0x27=1 if actual RPM drops below ceiling while hot"
+        );
+
+        assert_eq!(
+            evaluate_watchdog_tick(&at_ceiling, &cfg, now + Duration::from_secs(20), &mut stall).0,
+            Some(EmergencyReason::MainLoopHeartbeatStale),
+            "heartbeat stale must always trigger even at ceiling"
+        );
+    }
+
+    #[test]
+    fn watchdog_recovery_performs_atomic_keepalive_and_fan_handoff() {
+        let cfg = fast_cfg();
+        let mock_state = Arc::new(Mutex::new(MockState::default()));
+        let ms_c = mock_state.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let mut snap = WatchdogSnapshot::new();
+        snap.cpu_package_c = Some(97.0);
+        snap.gpu_c = Some(72.0);
+        snap.actual_fans = Some((40, 43));
+        snap.commanded_fans = Some((40, 43));
+        snap.desired_fans = Some((58, 61));
+        snap.sensors_ever_ok = true;
+        let snapshot = Arc::new(Mutex::new(snap));
+        let snap_c = snapshot.clone();
+
+        let shared = WatchdogShared::new(running.clone(), Arc::new(Mutex::new(())), snapshot);
+        let handle = spawn_watchdog_with_transport(cfg, shared.clone(), move || {
+            Ok(MockBios {
+                state: ms_c.clone(),
+            })
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(90));
+        assert!(shared.emergency.load(Ordering::SeqCst));
+
+        // Cool below recovery threshold (95 - 8 = 87 C).
+        {
+            let mut s = snap_c.lock().unwrap();
+            s.last_heartbeat = Instant::now();
+            s.cpu_package_c = Some(84.0);
+            s.gpu_c = Some(60.0);
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert!(!shared.emergency.load(Ordering::SeqCst));
+
+        let ops = mock_state.lock().unwrap().ops.clone();
+        assert_eq!(
+            ops,
+            vec![
+                MockOp::MaxFan(true),
+                MockOp::MaxFan(false),
+                MockOp::KeepAlive,
+                MockOp::SetFans(58, 61),
+            ],
+            "0x27=0 must be followed immediately by 0x10 + 0x2E handoff"
+        );
+
+        running.store(false, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn compute_handoff_fans_enforces_park_floor_and_hw_cap() {
+        let cfg = fast_cfg();
+        let mut snap = WatchdogSnapshot::new();
+        snap.desired_fans = Some((18, 21));
+        assert_eq!(compute_handoff_fans(&snap, &cfg), (26, 29));
+
+        snap.desired_fans = Some((70, 75));
+        assert_eq!(compute_handoff_fans(&snap, &cfg), (58, 61));
+
+        snap.desired_fans = None;
+        snap.commanded_fans = Some((45, 48));
+        assert_eq!(compute_handoff_fans(&snap, &cfg), (45, 48));
     }
 }

@@ -41,42 +41,40 @@ safe_exit_park_level = 26      # Cooling floor parked before restore-auto (~120 
 min_active_level = 18          # 1800 RPM floor; levels 1..=17 are strictly forbidden
 max_level = 58                 # 5800 RPM ceiling (from 8C99 OGH profile)
 
-# Asymmetric EWMA + hysteresis + slew-rate limits for quiet 80-84 C gaming plateau
-lambda_up = 0.25               # Faster response on temperature rise
+# Asymmetric EWMA + hysteresis + slew-rate limits (OGH-calm idle <=72 C, balanced load cooling)
+lambda_up = 0.10               # Matches OGH (0.10); absorbs brief desktop/browser boost spikes
 lambda_down = 0.08             # Smooth, gradual spin-down on cooling
-hysteresis_c = 1.5             # +-1.5 C deadband around curve step transitions
+hysteresis_c = 2.5             # +-2.5 C deadband to prevent desktop fan hunting
 ir_hysteresis_c = 2.0          # Step release margin below IR trigger (e.g. >=55 C on, <=53 C off)
-max_ramp_up_per_tick = 4       # +400 RPM max step per eval tick
-max_ramp_down_per_tick = 2     # -200 RPM max step per eval tick
+max_ramp_up_per_tick = 3       # +300 RPM max step per eval tick
+max_ramp_down_per_tick = 1     # -100 RPM max step per eval tick
 
-# Active PTM7950 / 80 C plateau profile (arbitrary number of points; 100 RPM linear interpolation)
+# Unified CPU & GPU cooling curves (identical brackets; 100 RPM linear interpolation)
 cpu_curve = [
     { temp_c = 50, level = 18 },
-    { temp_c = 68, level = 18 },
-    { temp_c = 72, level = 23 },
-    { temp_c = 77, level = 31 },
-    { temp_c = 80, level = 36 },
-    { temp_c = 84, level = 41 },
-    { temp_c = 87, level = 48 },
-    { temp_c = 90, level = 58 },
-]
-
-# GPU curve (NVML, protects 87 C RTX 4060 Laptop ceiling)
-gpu_curve = [
-    { temp_c = 68, level = 18 },
-    { temp_c = 72, level = 25 },
-    { temp_c = 77, level = 34 },
+    { temp_c = 72, level = 18 },
+    { temp_c = 75, level = 28 },
     { temp_c = 80, level = 40 },
-    { temp_c = 83, level = 50 },
-    { temp_c = 85, level = 58 },
+    { temp_c = 85, level = 50 },
+    { temp_c = 89, level = 58 },
 ]
 
-# Chassis/IR safety curve (from OGH 8C99 config).
+gpu_curve = [
+    { temp_c = 50, level = 18 },
+    { temp_c = 72, level = 18 },
+    { temp_c = 75, level = 28 },
+    { temp_c = 80, level = 40 },
+    { temp_c = 85, level = 50 },
+    { temp_c = 89, level = 58 },
+]
+
+# Chassis/IR safety curve (2-tier heat-soak protection).
 # Evaluated as an OGH step threshold (SwFanControl.cs:220-240), NOT linear interpolation:
-# 40 <= IR < 55 -> 0 (off); IR >= 55 -> 39 (3900 RPM).
+# 40 <= IR < 55 -> 0 (off); 55 <= IR < 58 -> 40 (4000 RPM); IR >= 58 -> 46 (4600 RPM).
 ir_curve = [
     { temp_c = 40, level = 0 },
-    { temp_c = 55, level = 39 },
+    { temp_c = 55, level = 40 },
+    { temp_c = 58, level = 46 },
 ]
 
 # --- Original 9-point OGH backup profile (extracted from HPOMENBG_20261219.log) ---

@@ -349,6 +349,14 @@ pub trait BiosTransport {
     fn hpq_available(&self) -> bool;
     fn hpq_status_note(&self) -> Option<&str>;
     fn get_sensor_temp(&self, index: u8) -> Result<BiosReply, WmiError>;
+    fn send_keepalive(&self) -> Result<BiosReply, WmiError>;
+    fn set_fan_levels(
+        &self,
+        fan1: u8,
+        fan2: u8,
+        max_fan1: u8,
+        max_fan2: u8,
+    ) -> Result<BiosReply, WmiError>;
     fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError>;
     fn restore_bios_auto_with_park(
         &self,
@@ -971,6 +979,20 @@ impl BiosTransport for WmiClient {
 
     fn get_sensor_temp(&self, index: u8) -> Result<BiosReply, WmiError> {
         WmiClient::get_sensor_temp(self, index)
+    }
+
+    fn send_keepalive(&self) -> Result<BiosReply, WmiError> {
+        WmiClient::send_keepalive(self)
+    }
+
+    fn set_fan_levels(
+        &self,
+        fan1: u8,
+        fan2: u8,
+        max_fan1: u8,
+        max_fan2: u8,
+    ) -> Result<BiosReply, WmiError> {
+        WmiClient::set_fan_levels(self, fan1, fan2, max_fan1, max_fan2)
     }
 
     fn set_max_fan(&self, enabled: bool) -> Result<BiosReply, WmiError> {

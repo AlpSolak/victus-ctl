@@ -1185,6 +1185,32 @@ pub fn run_daemon_with_control(
                     }
                 }
             }
+        } else if !safe_mode_bios_auto
+            && now_wd_emergency
+            && !bios_auto_for_degraded
+            && fan_mode != "auto"
+            && last_keepalive.elapsed() >= keepalive_interval
+        {
+            // Keep sending 0x10 keep-alive during WD_MAX so HP 8C99 EC failsafe timer
+            // (~120s) never expires while watchdog holds 0x27=1. Do NOT send 0x2E here.
+            match wmi_lock
+                .lock()
+                .map_err(|_| "WMI kilidi".to_string())
+                .and_then(|_g| {
+                    wmi.send_keepalive()
+                        .map_err(|e| format!("0x10 hata: {e}"))?;
+                    Ok(())
+                }) {
+                Ok(()) => {
+                    last_keepalive = Instant::now();
+                    keepalive_count = keepalive_count.saturating_add(1);
+                    sent_keepalive = true;
+                    consecutive_wmi_errors = 0;
+                }
+                Err(e) => {
+                    tracing::warn!("WD_MAX sırasında 0x10 keep-alive hatası: {e}");
+                }
+            }
         }
 
         if !safe_mode_bios_auto && consecutive_wmi_errors >= cfg.system.max_consecutive_wmi_errors {
@@ -1233,6 +1259,7 @@ pub fn run_daemon_with_control(
             s.ir_c = ir_temp;
             s.actual_fans = actual_fans;
             s.commanded_fans = last_written_fans;
+            s.desired_fans = Some(target_pair);
             if cpu_temp.is_some() || gpu_temp.is_some() {
                 s.sensors_ever_ok = true;
             }
